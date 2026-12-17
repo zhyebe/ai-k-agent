@@ -98,7 +98,9 @@ async function ensureReady() {
   if (!ready) await initVault();
 }
 
-export async function storeCredential({ username, password, target = {}, label = "", ownerUserId = "" }) {
+// isProtected(credentialRef) marks references that running or exposed tasks
+// trade with; those may be refreshed for the same account but never repointed.
+export async function storeCredential({ username, password, target = {}, label = "", ownerUserId = "", isProtected = null }) {
   await ensureReady();
   const normalizedUsername = String(username || "").trim();
   const normalizedPassword = String(password || "");
@@ -111,6 +113,9 @@ export async function storeCredential({ username, password, target = {}, label =
     adapterId: String(target.adapterId || ""),
   };
   const existing = findOwnedCredentialRecord({ ownerUserId: owner, target: nextTarget });
+  if (existing && typeof isProtected === "function" && isProtected(existing.id) && decryptSecret(existing.username) !== normalizedUsername) {
+    throw new Error("CREDENTIAL_IN_USE");
+  }
   const now = new Date().toISOString();
   const record = existing
     ? {

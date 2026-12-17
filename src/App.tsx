@@ -74,12 +74,13 @@ import {
   startTask,
   stopTask,
   syncProviderModels,
+  takeoverPendingAction,
   testConnector,
   testProvider,
   updateTask,
   userSession,
 } from "./lib/api";
-import type { AgentOutputLine, AgentRun, Decision, DesktopUpdateState, MarketCandle, MarketSnapshot, MarketTimeframe, PendingAction, Provider, Rule, SavedCredential, Skill, Task, TaskStatus, ViewKey, Workspace, WorkspaceUser } from "./types";
+import type { AgentOutputLine, AgentRun, Decision, DesktopUpdateState, MarketCandle, MarketSnapshot, MarketTimeframe, PendingAction, Provider, Rule, SavedCredential, Skill, Task, TaskStatus, ViewKey, Workspace, WorkflowLane, WorkflowPlan, WorkspaceUser } from "./types";
 import { version as appVersion } from "../package.json";
 import { BusyIcon, DataSkeleton, LoadError, LoadingStatus } from "./components/Loading";
 
@@ -237,8 +238,66 @@ const formatTime = (value: string) => {
 };
 
 const taskIsMonitoring = (task: Task | null | undefined) => Boolean(task && !task.stopLocked && (task.monitoringEnabled === true || (task.monitoringEnabled === undefined && ["STARTING", "MONITORING", "ANALYZING", "RISK_CHECK", "EXECUTING", "STOPPING"].includes(task.status))));
+// Desktop workflow lanes: a lane can keep running after stop to reconcile and exit.
+const lanesRunning = (task: Task | null | undefined) => (task?.workflowLanes || []).some((lane) => lane.running);
+const laneExitOnly = (lane: WorkflowLane) => lane.stopRequested || lane.exitOnly === true;
+const lanesAcceptingEntries = (task: Task | null | undefined) => (task?.workflowLanes || []).some((lane) => lane.running && !laneExitOnly(lane));
+const laneHasPosition = (lane: WorkflowLane) => Number(lane.position?.quantity) > 0;
+// Exposure = remaining position or an unresolved entry/exit order on this lane.
+const laneExposed = (lane: WorkflowLane) => laneHasPosition(lane) || Boolean(lane.pending?.entry || lane.pending?.exit);
+const intentStatusLabels: Record<string, string> = { PENDING: "待提交", SUBMITTING: "提交中", SUBMITTED: "已提交", OPEN: "挂单中", PARTIAL: "部分成交", UNKNOWN: "结果待核实" };
+const laneIntentText = (lane: WorkflowLane) => [lane.pending?.entry && `入场${intentStatusLabels[lane.pending.entry.status] || lane.pending.entry.status}`,
+  lane.pending?.exit && `离场${intentStatusLabels[lane.pending.exit.status] || lane.pending.exit.status}`].filter(Boolean).join(" · ");
+const planText = (plan: WorkflowPlan | null | undefined) => !plan ? "" : plan.action === "WAIT" ? `观望${plan.reason ? `：${plan.reason}` : ""}`
+  : `${plan.action === "BUY" ? "买涨" : plan.action === "SELL" ? "买跌" : plan.action} 入场 ${plan.entryMin === plan.entryMax ? formatLaneNumber(plan.entryMin) : `${formatLaneNumber(plan.entryMin)}–${formatLaneNumber(plan.entryMax)}`} · 目标 ${formatLaneNumber(plan.target)} · 止损 ${formatLaneNumber(plan.stop)}${plan.reason ? ` · ${plan.reason}` : ""}`;
+// Old releases left unresolved submissions on pendingAction and the archived
+// unsettledActions list; mirrors server/index.mjs legacyUnresolvedScope.
+const legacyActionOpen = (item: PendingAction | null | undefined) => Boolean(item && (["UNVERIFIED", "SUBMITTING", "AWAITING_FILL"].includes(item.status)
+  || (item.status === "WAITING" && (item.source || item.entrustedOrderIds?.length))));
+const legacyPendingScope = (task: Task | null | undefined) => {
+  const rows: Array<{ key: string; action: PendingAction }> = [];
+  if (legacyActionOpen(task?.pendingAction)) rows.push({ key: task!.pendingAction!.id || "pending", action: task!.pendingAction! });
+  (task?.unsettledActions || []).forEach((item, index) => { if (legacyActionOpen(item)) rows.push({ key: item.id || `unsettled:${index}`, action: item }); });
+  return [...new Map(rows.map((row) => [row.key, row])).values()];
+};
+const legacyPendingUnresolved = (task: Task | null | undefined) => legacyPendingScope(task).length > 0;
+const legacyActionLabel = (item: PendingAction) => `${item.exitType ? "离场" : item.action === "BUY" ? "买涨入场" : item.action === "SELL" ? "买跌入场" : item.action || "委托"}${item.suggestedQty ? ` ${item.suggestedQty} 手` : ""}${item.entrustedOrderIds?.length ? ` · 单号 ${item.entrustedOrderIds.join("、")}` : ""}（${item.status}）`;
+const workflowErrorLabels: Record<string, string> = {
+  TASK_HAS_EXPOSURE: "仍有持仓或未决委托，正在对账和离场，完成后才能修改、切换或删除",
+  TASK_LEGACY_UNRESOLVED: "旧版提交结果未知，请先在目标页核对委托与持仓，再确认人工接管",
+  TASK_LEGACY_SCOPE_CHANGED: "旧版未决委托已变化，请重新核对后再确认人工接管",
+  TASK_DELETING: "任务正在删除，暂不能启动或修改",
+  TASK_MUST_BE_STOPPED: "请先停止正在运行的任务",
+  TASK_STOPPING: "已停止开新单，工作流退出后再删除",
+  APP_EXIT_PENDING: "应用正在退出或安装更新，暂不启动新入场",
+  CREDENTIAL_IN_USE: "该账号凭据正被运行中或有持仓的任务使用，不能改成其他账号",
+  TASK_TARGET_CHANGED: "检查期间任务目标已变化，请重新检查连接",
+  PROVIDER_NOT_READY: "请先选择本机使用的 AI Provider",
+  LANE_NOT_FOUND: "该工作流不存在",
+  CONCURRENCY_MUST_BE_POSITIVE_INTEGER: "并发数需为 1～20 的整数",
+};
+const errorLabel = (error: unknown, fallback: string) => error instanceof Error ? workflowErrorLabels[error.message] || error.message : fallback;
+const lanePhaseLabels: Record<string, string> = {
+  READ: "打开站点", LOGIN: "登录验证", COLLECT: "采集行情", PREDICT_ENTRY: "AI 预测入场", WAIT_ENTRY: "等待入场价",
+  ENTRY_PENDING: "入场委托核对", HOLDING: "持仓管理", EXIT_PENDING: "离场委托核对", SETTLED: "本轮已结算",
+  STOPPED: "已停止", BLOCKED: "阻塞重试中",
+};
+const formatLaneNumber = (value: unknown) => value === null || value === undefined || value === "" || !Number.isFinite(Number(value)) ? "--" : Number(value).toLocaleString("zh-CN", { maximumFractionDigits: 4 });
+const laneErrorText = (value: unknown) => {
+  if (!value) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "object") { const record = value as Record<string, unknown>; return String(record.message || record.code || JSON.stringify(record)); }
+  return String(value);
+};
+const standaloneStatusCopy = (task: Task) => {
+  if (legacyPendingUnresolved(task)) return "旧版提交结果未知：请在目标页核对委托与持仓后确认人工接管";
+  if (lanesRunning(task) && !lanesAcceptingEntries(task)) return "已停止开新单，继续对账并管理已有持仓离场";
+  if (lanesRunning(task)) return task.mode === "LIVE" ? "AI 给出入场、目标与止损，程序按可成交价自动执行" : "影子记录：AI 计划和模拟成交只记录，不会下单";
+  return task.nextTrigger || "任务未运行";
+};
 const openPositions = (task: Task | null | undefined) => (task?.market?.account?.positions || []).filter((item) => Number(item.quantity) > 0);
 const consoleStatusCopy = (task: Task) => {
+  if (window.axiomDesktop?.standalone === true) return standaloneStatusCopy(task);
   if (task.stopLocked || task.status === "MANUAL_CONTROL") return "任务已停止，自动交易未运行";
   const sourceLabel = task.decisionSource === "ALGORITHM" ? "算法" : "AI";
   const pending = task.pendingAction;
@@ -387,7 +446,7 @@ function App() {
   const syncedProviderSelection = useRef("");
 
   const task = workspace.tasks.find((item) => item.id === selectedTaskId) || workspace.tasks[0] || null;
-  const isRunning = taskIsMonitoring(task);
+  const isRunning = taskIsMonitoring(task) || lanesRunning(task);
   const currentProviderId = workspace.providers.some((item) => item.id === localProviderId && item.configured) ? localProviderId : "";
   const runningTask = workspace.tasks.find(item => item.decisionSource !== "ALGORITHM" && taskIsMonitoring(item));
 
@@ -574,21 +633,42 @@ function App() {
     try {
       const next = await startTask(task.id, algorithm ? undefined : currentProviderId);
       replaceTask(next);
-      notify(next.status === "MONITORING" ? `${algorithm ? "本机算法" : "Agent"} 已开始持续监控` : "启动未通过，等待连接恢复");
+      if (window.axiomDesktop?.standalone === true) notify(lanesRunning(next) ? `已启动 ${next.concurrency ?? 1} 条工作流${next.mode === "LIVE" ? "，按 AI 计划自动交易" : "，只记录不下单"}` : next.nextTrigger || "启动未通过，等待连接恢复");
+      else notify(next.status === "MONITORING" ? `${algorithm ? "本机算法" : "Agent"} 已开始持续监控` : "启动未通过，等待连接恢复");
     } catch (error) {
-      notify(error instanceof Error && error.message === "不在开盘期间，不能使用" ? error.message : `启动失败：${error instanceof Error ? error.message : "请检查任务配置"}`);
+      notify(error instanceof Error && error.message === "不在开盘期间，不能使用" ? error.message : `启动失败：${errorLabel(error, "请检查任务配置")}`);
     } finally { setBusyAction(null); }
   }
 
-  async function handleStop() {
+  async function handleStop(lane?: number) {
     if (!task) return;
-    setBusyAction("stop");
+    setBusyAction(lane === undefined ? "stop" : `stop-lane:${lane}`);
     try {
-      const next = await stopTask(task.id);
+      const next = await stopTask(task.id, lane);
       replaceTask(next);
-      notify("已停止自动运行，现有持仓保持不变");
+      if (window.axiomDesktop?.standalone !== true) notify("已停止自动运行，现有持仓保持不变");
+      else {
+        const target = lane === undefined ? "全部工作流" : `第 ${lane} 条工作流`;
+        notify(lanesRunning(next) ? `${target}已停止开新单，继续对账并管理已有持仓离场` : `${target}已停止`);
+      }
     } catch (error) {
-      notify(`停止失败：${error instanceof Error ? error.message : "请稍后重试"}`);
+      notify(`停止失败：${errorLabel(error, "请稍后重试")}`);
+    } finally { setBusyAction(null); }
+  }
+
+  async function handleLegacyTakeover() {
+    if (!task) return;
+    const scope = legacyPendingScope(task);
+    if (!scope.length) return;
+    // Takeover covers every listed legacy row; workflow lanes keep their own reconciliation.
+    if (!window.confirm(`以下 ${scope.length} 条旧版委托将一并标记为人工接管：\n${scope.map((row) => `· ${legacyActionLabel(row.action)}`).join("\n")}\n\n请确认已在目标页逐条核对委托与持仓。原始记录会保留；当前工作流持仓不受影响。确认后 Axiom 才允许重新启动此任务。`)) return;
+    setBusyAction("takeover");
+    try {
+      const next = await takeoverPendingAction(task.id);
+      replaceTask(next);
+      notify(next.nextTrigger || "已人工接管旧版未决委托");
+    } catch (error) {
+      notify(`接管失败：${errorLabel(error, "请稍后重试")}`);
     } finally { setBusyAction(null); }
   }
 
@@ -631,7 +711,7 @@ function App() {
       replaceTask(next);
       notify(next.nextTrigger || `已切换监测盘口：${selection.symbolName || selection.symbol}`);
     } catch (error) {
-      notify(`切换监测盘口失败：${error instanceof Error ? error.message : "请稍后重试"}`);
+      notify(`切换监测盘口失败：${errorLabel(error, "请稍后重试")}`);
     } finally { setBusyAction(null); }
   }
 
@@ -641,9 +721,9 @@ function App() {
     try {
       const next = await setTaskMode(task.id, mode);
       replaceTask(next);
-      notify(next.mode === "LIVE" ? (next.autoDecisionEnabled ? "实盘自动入场、自动离场" : "实盘手动入场、自动离场") : "已切换为观察模式，确认后也不会提交实盘");
+      notify(window.axiomDesktop?.standalone === true ? (next.mode === "LIVE" ? "已切换实盘：启动后按 AI 计划自动入场和离场" : "已切换为不下单模式") : next.mode === "LIVE" ? (next.autoDecisionEnabled ? "实盘自动入场、自动离场" : "实盘手动入场、自动离场") : "已切换为观察模式，确认后也不会提交实盘");
     } catch (error) {
-      notify(`切换运行模式失败：${error instanceof Error ? error.message : "请稍后重试"}`);
+      notify(`切换运行模式失败：${errorLabel(error, "请稍后重试")}`);
     } finally { setBusyAction(null); }
   }
 
@@ -698,7 +778,10 @@ function App() {
       if (result.output) setAgentLines(result.output);
       if (result.run) setAgentRuns((current) => [result.run!, ...current.filter((item) => item.id !== result.run!.id)]);
       const flags = result.task.decision.riskFlags || [];
-      if (result.skipped) notify("上一轮分析仍在进行，已跳过本次触发");
+      const plan = (result as { plan?: WorkflowPlan | null }).plan;
+      if (result.code) notify(`分析失败：${errorLabel(new Error(result.code), "请检查目标连接与模型配置")}`);
+      else if (result.skipped) notify("上一轮分析仍在进行，已跳过本次触发");
+      else if (result.route === "AGENT_ANALYSIS") notify(plan ? `单次分析（不下单）：${planText(plan)}` : "单次分析未返回计划");
       else if (result.route === "SUGGESTION_PENDING") {
         const target = decisionTargetLabel(result.task.decision);
         notify(`${target ? `${target} ` : ""}已生成${algorithm ? "算法" : "AI"}建议`);
@@ -706,7 +789,7 @@ function App() {
       else if (result.task.status === "PAUSED" || result.task.status === "BLOCKED") notify(`分析暂停：${displayLabel(flags[0] || result.route || result.task.status, { ...riskLabels, ...routeLabels, ...statusMetaLabels }, "需要处理")}`);
       else notify(`分析完成：${decisionTargetLabel(result.task.decision) ? `${decisionTargetLabel(result.task.decision)} · ` : ""}${displaySuggestion(result.task.decision.action)}`);
     } catch (error) {
-      notify(error instanceof Error && error.message === "不在开盘期间，不能使用" ? error.message : `分析失败：${error instanceof Error ? error.message : "请检查目标连接与模型配置"}`);
+      notify(error instanceof Error && error.message === "不在开盘期间，不能使用" ? error.message : `分析失败：${errorLabel(error, "请检查目标连接与模型配置")}`);
     } finally { setBusyAction(null); }
   }
 
@@ -786,7 +869,7 @@ function App() {
         }));
         notify(`已删除 ${skill.title}，并从 AI 经验索引移除`);
       } catch (error) {
-        notify(`删除失败：${error instanceof Error ? error.message : "请稍后重试"}`);
+        notify(`删除失败：${errorLabel(error, "请稍后重试")}`);
       }
     });
   }
@@ -885,14 +968,18 @@ function App() {
         setModal(null);
         notify(`任务已更新：${updated.name}`);
       } catch (error) {
-        notify(`更新失败：${error instanceof Error && error.message === "TASK_MUST_BE_STOPPED" ? "请先停止正在运行的任务" : error instanceof Error ? error.message : "请稍后重试"}`);
+        notify(`更新失败：${errorLabel(error, "请稍后重试")}`);
         throw error;
       }
     });
   }
 
   async function handleTaskDelete(target: Task) {
-    const running = taskIsMonitoring(target);
+    const running = taskIsMonitoring(target) || lanesRunning(target);
+    if (window.axiomDesktop?.standalone === true && ((target.workflowLanes || []).some(laneExposed) || legacyPendingUnresolved(target))) {
+      notify(`删除失败：${workflowErrorLabels.TASK_HAS_EXPOSURE}`);
+      return;
+    }
     if (!window.confirm(`确定删除“${target.name}”吗？${running ? "运行会立即停止，" : ""}该任务的分析、运行和订单记录会一并永久删除。`)) return;
     await withBusy(`task-delete:${target.id}`, async () => {
       try {
@@ -904,7 +991,7 @@ function App() {
         }
         notify(`任务已删除：${target.name}`);
       } catch (error) {
-        notify(`删除失败：${error instanceof Error ? error.message : "请稍后重试"}`);
+        notify(`删除失败：${errorLabel(error, "请稍后重试")}`);
       }
     });
   }
@@ -951,8 +1038,8 @@ function App() {
           {workspace.health?.dbAvailable === false && <LoadError title="本机数据保存失败" message="请检查磁盘空间和数据目录权限；未成功保存的修改需重新提交。" onRetry={() => setRefreshVersion(value => value + 1)} />}
           {!workspaceReady && !loadError && <DataSkeleton label="正在加载工作区" layout={view === "console" ? "dashboard" : "list"} />}
           {workspaceReady && <>
-          {view === "console" && (task ? <ConsoleView task={task} currentProviderId={currentProviderId} workspace={workspace} isRunning={isRunning} busyAction={busyAction} onStart={handleStart} onStop={handleStop} onAutoJudge={handleAutoJudge} onAnalyze={handleAnalyze} onOpenStream={openAgentOutput} onConnectorTest={handleConnectorTest} onToggleAutoDecision={handleAutoDecisionToggle} onSelectProvider={handleSelectProvider} onSelectMarket={handleSelectMarket} onSetMode={handleSetMode} /> : <EmptyTaskState onCreate={() => setModal("task")} />)}
-          {view === "workflows" && (task ? <WorkflowsView tasks={workspace.tasks} task={task} onSelect={setSelectedTaskId} onCreate={() => setModal("task")} onEdit={() => setModal("task-edit")} onDelete={handleTaskDelete} onRun={handleStart} onStop={handleStop} busyAction={busyAction} /> : <EmptyTaskState onCreate={() => setModal("task")} />)}
+          {view === "console" && (task ? <ConsoleView task={task} currentProviderId={currentProviderId} workspace={workspace} isRunning={isRunning} busyAction={busyAction} onStart={handleStart} onStop={() => handleStop()} onAutoJudge={handleAutoJudge} onAnalyze={handleAnalyze} onOpenStream={openAgentOutput} onConnectorTest={handleConnectorTest} onToggleAutoDecision={handleAutoDecisionToggle} onSelectProvider={handleSelectProvider} onSelectMarket={handleSelectMarket} onSetMode={handleSetMode} onStopLane={handleStop} onLegacyTakeover={handleLegacyTakeover} /> : <EmptyTaskState onCreate={() => setModal("task")} />)}
+          {view === "workflows" && (task ? <WorkflowsView tasks={workspace.tasks} task={task} onSelect={setSelectedTaskId} onCreate={() => setModal("task")} onEdit={() => setModal("task-edit")} onDelete={handleTaskDelete} onRun={handleStart} onStop={() => handleStop()} busyAction={busyAction} /> : <EmptyTaskState onCreate={() => setModal("task")} />)}
           {view === "skills" && <SkillsView skills={workspace.skills} rag={workspace.rag} onCreate={() => setModal("skill")} onApprove={handleSkillApprove} onDelete={handleSkillDelete} busyAction={busyAction} />}
           {view === "connectors" && <ConnectorsView task={task} currentProviderId={currentProviderId} providers={workspace.providers} onConnectorTest={handleConnectorTest} onConnectorDiscover={handleConnectorDiscover} onProviderCreate={() => { setEditingProvider(null); setModal("provider"); }} onProviderEdit={(provider) => { setEditingProvider(provider); setModal("provider"); }} onProviderTest={handleProviderTest} onProviderModels={handleProviderModels} onProviderDelete={handleProviderDelete} onSelectProvider={handleSelectProvider} onCreateTask={() => setModal("task")} busyAction={busyAction} />}
           {view === "runs" && <RunsView runs={workspace.runs} agentRuns={workspace.agentRuns || []} orders={workspace.orders || []} />}
@@ -973,9 +1060,11 @@ function App() {
   );
 }
 
-function ConsoleView({ task, currentProviderId, workspace, isRunning, busyAction, onStart, onStop, onAutoJudge, onAnalyze, onOpenStream, onConnectorTest, onToggleAutoDecision, onSelectProvider, onSelectMarket, onSetMode }: { task: Task; currentProviderId: string; workspace: Workspace; isRunning: boolean; busyAction: string | null; onStart: () => void; onStop: () => void; onAutoJudge: () => void; onAnalyze: () => void; onOpenStream: () => void; onConnectorTest: (payload: Record<string, unknown>) => void; onToggleAutoDecision: (enabled: boolean) => void; onSelectProvider: (providerId: string) => void; onSelectMarket: (selection: { symbol: string; symbolName?: string; instrumentId?: string }) => void; onSetMode: (mode: string) => void }) {
+function ConsoleView({ task, currentProviderId, workspace, isRunning, busyAction, onStart, onStop, onAutoJudge, onAnalyze, onOpenStream, onConnectorTest, onToggleAutoDecision, onSelectProvider, onSelectMarket, onSetMode, onStopLane, onLegacyTakeover }: { task: Task; currentProviderId: string; workspace: Workspace; isRunning: boolean; busyAction: string | null; onStart: () => void; onStop: () => void; onStopLane: (lane: number) => void; onLegacyTakeover: () => void; onAutoJudge: () => void; onAnalyze: () => void; onOpenStream: () => void; onConnectorTest: (payload: Record<string, unknown>) => void; onToggleAutoDecision: (enabled: boolean) => void; onSelectProvider: (providerId: string) => void; onSelectMarket: (selection: { symbol: string; symbolName?: string; instrumentId?: string }) => void; onSetMode: (mode: string) => void }) {
   const standalone = window.axiomDesktop?.standalone === true;
   const automaticTrading = standalone && task.mode === "LIVE";
+  // After stop, lanes may keep running only to reconcile and exit existing positions.
+  const exitOnly = standalone && lanesRunning(task) && !lanesAcceptingEntries(task);
   const pendingReview = !standalone && task.mode !== "LIVE" && task.autoDecisionEnabled !== true && task.rules.some((rule) => rule.status === "pending" && rule.mode === "REVIEW");
   const providers = configuredProviders(workspace.providers);
   const positions = openPositions(task);
@@ -987,9 +1076,9 @@ function ConsoleView({ task, currentProviderId, workspace, isRunning, busyAction
         <div className="last-sync"><span className="online-dot" />{task.market ? `${task.market.source} · ${formatTime(task.market.observedAt)}` : "等待数据采集"}</div>
         <button className="button button-quiet" onClick={onOpenStream}><Terminal size={15} />输出流</button>
         <button className="button button-secondary" onClick={onAnalyze} disabled={busyAction !== null}><BusyIcon busy={busyAction === "analyze"}><BarChart3 size={15} /></BusyIcon>{busyAction === "analyze" ? "分析中" : "立即分析"}</button>
-        {isRunning
-          ? <button className="button button-danger" onClick={onStop} disabled={busyAction !== null}><BusyIcon busy={busyAction === "stop"}><Square size={15} /></BusyIcon>{busyAction === "stop" ? "正在停止" : automaticTrading ? "停止自动交易" : "停止观察"}</button>
-          : <button className="button button-primary" onClick={onStart} disabled={busyAction !== null}><BusyIcon busy={busyAction === "start"}><Play size={15} /></BusyIcon>{busyAction === "start" ? "检查中" : automaticTrading ? "开始自动交易" : "开始观察"}</button>}
+        {isRunning && !exitOnly
+          ? <button className="button button-danger" onClick={onStop} disabled={busyAction !== null}><BusyIcon busy={busyAction === "stop"}><Square size={15} /></BusyIcon>{busyAction === "stop" ? "正在停止" : standalone ? "全部停止（持仓继续管理）" : automaticTrading ? "停止自动交易" : "停止观察"}</button>
+          : <button className="button button-primary" onClick={onStart} disabled={busyAction !== null || (standalone && legacyPendingUnresolved(task))}><BusyIcon busy={busyAction === "start"}><Play size={15} /></BusyIcon>{busyAction === "start" ? "检查中" : automaticTrading ? "开始自动交易" : "开始观察"}</button>}
       </div>
     </section>
     <section className="status-strip">
@@ -998,16 +1087,55 @@ function ConsoleView({ task, currentProviderId, workspace, isRunning, busyAction
         <label className="provider-switch"><select aria-label="运行模式" value={task.mode} disabled={busyAction !== null} onChange={(event) => onSetMode(event.target.value)}><option value="PAPER">观察 / 建议</option><option value="SHADOW">影子记录</option><option value="LIVE">实盘（可自动下单）</option></select></label>
         {task.decisionSource !== "ALGORITHM" && <label className="provider-switch"><Bot size={13} /><select aria-label="分析模型" value={currentProviderId} disabled={busyAction !== null || providers.length === 0} onChange={(event) => onSelectProvider(event.target.value)}><option value="">选择本机 AI Provider</option>{providers.length ? providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} · {provider.model}</option>) : <option value="">未配置 Provider</option>}</select></label>}
         {!standalone && <label className={`auto-decision-switch ${task.autoDecisionEnabled ? "on" : ""}`}><input type="checkbox" aria-label={task.mode === "LIVE" ? "自动入场" : "自动确认"} checked={task.autoDecisionEnabled === true} disabled={busyAction !== null || task.pendingAction?.status === "SUBMITTING"} onChange={(event) => onToggleAutoDecision(event.target.checked)} /><span>{task.mode === "LIVE" ? (task.autoDecisionEnabled ? "自动入场" : "手动入场") : `自动确认 ${task.autoDecisionEnabled ? "开" : "关"}`}</span></label>}
-        <span>单笔下单量 {task.entryQuantity ?? 1}</span><span>停盘 {formatShanghaiMinute(task.tradingSession?.closesAt)}</span><span><LockKeyhole size={13} />{task.mode === "LIVE" ? (task.autoDecisionEnabled ? "入场 自动 · 离场 自动" : "入场 手动 · 离场 自动") : "下单 已禁止"}</span><span><Clock3 size={13} />下次检查 {task.nextPollAt ? formatTime(task.nextPollAt) : "等待安排"}</span>
+        <span>单笔下单量 {task.entryQuantity ?? 1}</span>{standalone && <span>并发 {task.concurrency ?? 1} 条</span>}<span>停盘 {formatShanghaiMinute(task.tradingSession?.closesAt)}</span><span><LockKeyhole size={13} />{standalone ? (task.mode === "LIVE" ? "AI 计划 · 程序自动入场离场" : "下单 已禁止") : task.mode === "LIVE" ? (task.autoDecisionEnabled ? "入场 自动 · 离场 自动" : "入场 手动 · 离场 自动") : "下单 已禁止"}</span><span><Clock3 size={13} />下次检查 {task.nextPollAt ? formatTime(task.nextPollAt) : "等待安排"}</span>
         {task.decisionSource !== "ALGORITHM" && <span><Database size={13} />{workspace.rag?.mode === "direct-ai" ? "经验直传 AI" : `${workspace.rag?.indexedChunks || 0} 个索引切片`}</span>}
       </div>
     </section>
+    {standalone && legacyPendingUnresolved(task) && <div className="decision-safe lane-legacy" role="alert"><AlertTriangle size={14} /><span>旧版提交结果未知 {legacyPendingScope(task).length} 条：{legacyPendingScope(task).map((row) => legacyActionLabel(row.action)).join("；")}。请先在目标页核对委托与持仓，接管将覆盖以上全部条目。</span><button type="button" className="button button-small button-secondary" onClick={onLegacyTakeover} disabled={busyAction !== null}><BusyIcon busy={busyAction === "takeover"}><Check size={13} /></BusyIcon>已核对，人工接管</button></div>}
+    {standalone && <WorkflowLanesPanel task={task} busyAction={busyAction} onStopLane={onStopLane} />}
     <div className="console-grid"><DecisionPanel task={task} pendingReview={pendingReview} onAutoJudge={onAutoJudge} busyAction={busyAction} /><MarketPanel task={task} onSelectMarket={onSelectMarket} busyAction={busyAction} /></div>
     <div className="metrics-grid"><MetricCard label="账户权益" value={task.metrics.equity ? formatCurrency(task.metrics.equity) : "--"} detail={task.market?.account?.availableFunds != null ? `可用 ${formatCurrency(Number(task.market.account.availableFunds))}` : "以目标页面为准"} change={task.metrics.equity ? formatPercent(task.metrics.dayPnlPct) : "未采集"} tone="green" icon={<WalletIcon />} /><MetricCard label="今日盈亏" value={task.metrics.equity ? formatCurrency(task.metrics.dayPnl) : "--"} detail={positions.length ? `${positions.length} 笔持仓` : "只读"} change={displayLabel(task.market?.trend, trendLabels, "未知")} tone="green" icon={<ArrowUpRight size={16} />} /><MetricCard label="当前敞口" value={`${task.metrics.exposurePct}%`} detail="上限 30%" change={openQty ? `持仓 ${openQty}` : "观察"} tone="blue" icon={<Gauge size={16} />} /><MetricCard label="风险预算" value={`${task.metrics.riskBudgetPct}%`} detail="剩余可用" change={displayAction(task.decision.action)} tone="amber" icon={<ShieldCheck size={16} />} /></div>
     <WorkflowPanel task={task} onConnectorTest={onConnectorTest} busyAction={busyAction} />
     {task.exitMonitor && <div className="decision-safe" role={task.exitMonitor.status === "ERROR" ? "alert" : "status"}><Clock3 size={14} /><span>{task.exitMonitor.message}</span></div>}
-    <RulesPanel rules={task.rules} sourceLabel={task.decisionSource === "ALGORITHM" ? "算法" : "AI"} automatic={task.mode === "LIVE" || task.autoDecisionEnabled === true} pendingReview={pendingReview} onAutoJudge={onAutoJudge} busyAction={busyAction} />
+    {!standalone && <RulesPanel rules={task.rules} sourceLabel={task.decisionSource === "ALGORITHM" ? "算法" : "AI"} automatic={task.mode === "LIVE" || task.autoDecisionEnabled === true} pendingReview={pendingReview} onAutoJudge={onAutoJudge} busyAction={busyAction} />}
   </>;
+}
+
+function WorkflowLanesPanel({ task, busyAction, onStopLane }: { task: Task; busyAction: string | null; onStopLane: (lane: number) => void }) {
+  const lanes = task.workflowLanes || [];
+  return <section className="panel lanes-panel" aria-label="并发工作流">
+    <div className="panel-header"><div><div className="panel-kicker"><Workflow size={14} />并发工作流</div><h2>{lanes.length || task.concurrency || 1} 条 · 每条独立入场、持仓与离场</h2>{Number(task.retiredGrossPnl) !== 0 && Number.isFinite(Number(task.retiredGrossPnl)) && <small className="tabular">并发下调前已结算盈亏 {formatLaneNumber(task.retiredGrossPnl)}</small>}</div></div>
+    {lanes.length === 0
+      ? <p className="lanes-empty">启动后每条工作流在这里显示本轮状态、AI 计划、持仓和盈亏。</p>
+      : <div className="lane-table" role="table" aria-label="工作流状态">
+        <div className="lane-row lane-head" role="row">{["工作流", "状态", "AI 入场区间", "离场目标", "止损", "持仓", "盈亏", "重试", "最近错误", ""].map((label, index) => <span role="columnheader" key={index}>{label}</span>)}</div>
+        {lanes.map((lane) => {
+          const plan = lane.plan;
+          const entry = plan?.entryMin == null && plan?.entryMax == null ? "--" : plan?.entryMin === plan?.entryMax ? formatLaneNumber(plan?.entryMin) : `${formatLaneNumber(plan?.entryMin)} – ${formatLaneNumber(plan?.entryMax)}`;
+          const side = String(lane.position?.side || "");
+          const position = laneHasPosition(lane) ? `${["BUY", "LONG"].includes(side) ? "多" : ["SELL", "SHORT"].includes(side) ? "空" : side} ${formatLaneNumber(lane.position?.quantity)} @ ${formatLaneNumber(lane.position?.entryPrice)}` : "空仓";
+          const partial = Number(lane.position?.exitedQuantity) > 0 ? `已平 ${formatLaneNumber(lane.position?.exitedQuantity)} / ${formatLaneNumber(lane.position?.entryQuantity)}` : "";
+          const intents = laneIntentText(lane);
+          const pnl = Number(lane.grossPnl);
+          const error = laneErrorText(lane.lastError);
+          const managing = lane.running && laneExitOnly(lane);
+          const stopping = busyAction === `stop-lane:${lane.lane}`;
+          return <div className={`lane-row ${managing ? "lane-exit-only" : ""}`} role="row" key={lane.lane}>
+            <span role="cell"><b>第 {lane.lane} 条</b>{lane.roundId && <small className="tabular">{lane.roundId.slice(-8)}</small>}</span>
+            <span role="cell"><b>{lanePhaseLabels[lane.phase] || lane.phase || (lane.running ? "运行中" : "未运行")}</b>{managing && <small>已停止开仓 · 继续管理持仓</small>}{intents && <small>{intents}</small>}</span>
+            <span role="cell" className="tabular">{entry}{plan?.action && ["BUY", "SELL"].includes(plan.action) && <small>{plan.action === "BUY" ? "买涨" : "买跌"}</small>}</span>
+            <span role="cell" className="tabular">{formatLaneNumber(plan?.target)}</span>
+            <span role="cell" className="tabular">{formatLaneNumber(plan?.stop)}{plan?.hardStop != null && <small>硬止损 {formatLaneNumber(plan.hardStop)}</small>}</span>
+            <span role="cell" className="tabular">{position}{partial && <small>{partial}</small>}</span>
+            <span role="cell" className={`tabular ${Number.isFinite(pnl) && lane.grossPnl !== null ? (pnl > 0 ? "text-green" : pnl < 0 ? "text-red" : "") : ""}`}>{lane.grossPnl === null ? "--" : formatLaneNumber(lane.grossPnl)}</span>
+            <span role="cell" className="tabular">{lane.exitRetryCount || 0}</span>
+            <span role="cell" className="lane-error" title={error}>{error || "—"}</span>
+            <span role="cell">{lane.running && !laneExitOnly(lane) && <button type="button" className="button button-small button-quiet" aria-label={`停止第 ${lane.lane} 条（持仓继续管理）`} onClick={() => onStopLane(lane.lane)} disabled={busyAction !== null}><BusyIcon busy={stopping}><Square size={12} /></BusyIcon>{stopping ? "停止中" : "停止此条"}</button>}</span>
+          </div>;
+        })}
+      </div>}
+    <p className="lanes-note"><ShieldCheck size={13} />停止只禁止新入场。已有持仓和未决委托继续对账，并按目标、止损和期限离场，完成后才停止。</p>
+  </section>;
 }
 
 function MetricCard({ label, value, detail, change, tone, icon }: { label: string; value: string; detail: string; change: string; tone: string; icon: React.ReactNode }) {
@@ -1279,7 +1407,7 @@ function DecisionPanel({ task, pendingReview, onAutoJudge, busyAction }: { task:
         {task.exitOutcomes?.slice(-5).reverse().map(outcome => <p key={outcome.pendingId}><strong>离场后观测 {formatTime(outcome.confirmedAt)}</strong>3 分钟：{outcome.after3Minutes?.status === "OBSERVED" ? `若仍持有，毛点差 ${outcome.after3Minutes.hypotheticalGrossPoints}` : outcome.after3Minutes ? "无有效报价" : "待观察"}；5 分钟：{outcome.after5Minutes?.status === "OBSERVED" ? `若仍持有，毛点差 ${outcome.after5Minutes.hypotheticalGrossPoints}` : outcome.after5Minutes ? "无有效报价" : "待观察"}。观测不代表实际成交收益。</p>)}
       </div> : null}
       {decision.invalidation ? <div className="invalidation"><AlertTriangle size={18} /><span>趋势失效位：{decision.invalidation}</span></div> : null}
-      {task.stopLocked ? <div className="decision-safe decision-stopped"><Square size={14} /><span>任务已停止，自动交易未运行</span></div> : task.mode === "LIVE" ? <div className="decision-safe" role={pending?.status === "WAITING" && !pending.exitType && !task.autoDecisionEnabled ? "alert" : "status"}><Activity size={16} /><span>{pending?.status === "WAITING" && !pending.exitType && !task.autoDecisionEnabled ? (pending.formFilled ? `已填表，请在目标页点击${pending.action === "SELL" ? "卖出订立" : "买入订立"}，程序随后确认并监控离场` : pending.message) : pending?.message || (task.autoDecisionEnabled ? `${sourceLabel}决定入场，程序持续监控离场` : "手动入场，程序持续监控离场")}</span></div> : pending && !(task.autoDecisionEnabled && pending.status === "WAITING") ? <PendingActionCard pending={pending} /> : pendingReview ? <div className="decision-actions"><button className="button button-primary button-full" onClick={onAutoJudge} disabled={busyAction !== null}><BusyIcon busy={busyAction === "judge"}><Check size={15} /></BusyIcon>{busyAction === "judge" ? "记录中" : "确认规则并继续"}</button></div> : <div className="decision-safe"><ShieldCheck size={14} /><span>{task.autoDecisionEnabled ? "全自动确认建议，观察模式不会下单" : "观察模式只记录建议，确认后也不会提交实盘"}</span></div>}
+      {task.stopLocked ? <div className="decision-safe decision-stopped"><Square size={14} /><span>任务已停止，自动交易未运行</span></div> : task.mode === "LIVE" ? <div className="decision-safe" role={pending?.status === "WAITING" && !pending.exitType && !task.autoDecisionEnabled ? "alert" : "status"}><Activity size={16} /><span>{pending?.status === "WAITING" && !pending.exitType && !task.autoDecisionEnabled ? (pending.formFilled ? `已填表，请在目标页点击${pending.action === "SELL" ? "卖出订立" : "买入订立"}，程序随后确认并监控离场` : pending.message) : pending?.message || (window.axiomDesktop?.standalone === true ? "AI 给出入场区间、目标与止损，程序按可成交价执行并管理离场" : task.autoDecisionEnabled ? `${sourceLabel}决定入场，程序持续监控离场` : "手动入场，程序持续监控离场")}</span></div> : pending && !(task.autoDecisionEnabled && pending.status === "WAITING") ? <PendingActionCard pending={pending} /> : pendingReview ? <div className="decision-actions"><button className="button button-primary button-full" onClick={onAutoJudge} disabled={busyAction !== null}><BusyIcon busy={busyAction === "judge"}><Check size={15} /></BusyIcon>{busyAction === "judge" ? "记录中" : "确认规则并继续"}</button></div> : <div className="decision-safe"><ShieldCheck size={14} /><span>{task.autoDecisionEnabled ? "全自动确认建议，观察模式不会下单" : "观察模式只记录建议，确认后也不会提交实盘"}</span></div>}
       {historicalRequests.length ? <div className="decision-safe" role="status"><Activity size={14} /><span>后台核实 {historicalRequests.length} 笔历史请求</span></div> : null}
       <details className="decision-details">
         <summary>分析依据与各盘详情</summary>
@@ -1375,7 +1503,7 @@ function defaultSessionInputs(now = Date.now()) {
 }
 
 function WorkflowsView({ tasks, task, onSelect, onCreate, onEdit, onDelete, onRun, onStop, busyAction }: { tasks: Task[]; task: Task; onSelect: (taskId: string) => void; onCreate: () => void; onEdit: () => void; onDelete: (task: Task) => void; onRun: () => void; onStop: () => void; busyAction: string | null }) {
-  const isRunning = taskIsMonitoring(task);
+  const isRunning = taskIsMonitoring(task) || lanesAcceptingEntries(task);
   return <>
     <section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line" />我的任务</div><h1>任务管理</h1><p>在本机创建、切换、编辑和删除任务。</p></div><button className="button button-primary" onClick={onCreate}><Plus size={16} />新建任务</button></section>
     <div className="task-management-grid">
@@ -1389,9 +1517,9 @@ function WorkflowsView({ tasks, task, onSelect, onCreate, onEdit, onDelete, onRu
         <div className="overview-title-row"><h2>{task.name}</h2><StatusBadge status={task.status} />{taskIsMonitoring(task) && <span className="monitoring-intent"><Activity size={13} />后台持续监测</span>}</div>
         <p className="overview-description">{task.target.type === "website" ? "网站连接" : "桌面 App 连接"} · {task.target.name} · {task.symbol} · {task.timeframe} · {displayLabel(task.mode, modeLabels, "观察模式")}</p>
         <div className="large-flow">{task.workflow.map((step, index) => <div className={`large-step ${step.status}`} key={step.key}><div className="large-step-number">{step.status === "complete" ? <Check size={15} /> : index + 1}</div><div><strong>{step.label}</strong><span>{step.detail}</span></div>{index < task.workflow.length - 1 && <div className="large-step-line" />}</div>)}</div>
-        <div className="overview-actions"><button className={`button ${isRunning ? "button-danger" : "button-primary"}`} onClick={isRunning ? onStop : onRun} disabled={busyAction !== null}>{isRunning ? <><BusyIcon busy={busyAction === "stop"}><Square size={15} /></BusyIcon>{busyAction === "stop" ? "正在停止" : "停止观察"}</> : <><BusyIcon busy={busyAction === "start"}><Play size={15} /></BusyIcon>{busyAction === "start" ? "检查中" : "运行任务"}</>}</button><button type="button" className="button button-secondary" onClick={onEdit} disabled={busyAction !== null}><Pencil size={14} />编辑</button><button type="button" className="button button-danger" onClick={() => onDelete(task)} disabled={busyAction !== null}><Trash2 size={14} />删除</button></div>
+        <div className="overview-actions"><button className={`button ${isRunning ? "button-danger" : "button-primary"}`} onClick={isRunning ? onStop : onRun} disabled={busyAction !== null}>{isRunning ? <><BusyIcon busy={busyAction === "stop"}><Square size={15} /></BusyIcon>{busyAction === "stop" ? "正在停止" : window.axiomDesktop?.standalone === true ? "全部停止（持仓继续管理）" : "停止观察"}</> : <><BusyIcon busy={busyAction === "start"}><Play size={15} /></BusyIcon>{busyAction === "start" ? "检查中" : "运行任务"}</>}</button><button type="button" className="button button-secondary" onClick={onEdit} disabled={busyAction !== null}><Pencil size={14} />编辑</button><button type="button" className="button button-danger" onClick={() => onDelete(task)} disabled={busyAction !== null}><Trash2 size={14} />删除</button></div>
       </div>
-      <aside className="workflow-side"><div className="side-stat"><span>任务状态</span><strong>{statusMeta[task.status]?.label || "待确认"}</strong><small>{task.nextTrigger || "等待启动"}</small></div><div className="side-stat"><span>当前建议</span><strong className="tabular">{task.decision.riskFlags.includes("NOT_ANALYZED") ? "--" : displayAction(task.decision.action)}</strong><small>{task.mode === "LIVE" ? (task.autoDecisionEnabled ? "自动入场 · 自动离场" : "手动入场 · 自动离场") : "观察模式不下单"}</small></div><div className="side-stat"><span>风险标记</span><strong className="tabular">{task.decision.riskFlags.length}</strong><small>{task.decision.riskFlags[0] ? displayLabel(task.decision.riskFlags[0], riskLabels, "待确认") : "无"}</small></div><div className="side-note"><ShieldCheck size={16} /><div><b>自动执行边界</b><span>{task.mode === "LIVE" ? (task.autoDecisionEnabled ? "AI 自动入场、监控与离场" : "用户点击入场，AI 自动确认、监控与离场") : "只给出买卖建议，不提交实盘"}</span></div></div></aside>
+      <aside className="workflow-side"><div className="side-stat"><span>任务状态</span><strong>{statusMeta[task.status]?.label || "待确认"}</strong><small>{task.nextTrigger || "等待启动"}</small></div><div className="side-stat"><span>当前建议</span><strong className="tabular">{task.decision.riskFlags.includes("NOT_ANALYZED") ? "--" : displayAction(task.decision.action)}</strong><small>{task.mode === "LIVE" ? (window.axiomDesktop?.standalone === true || task.autoDecisionEnabled ? "自动入场 · 自动离场" : "手动入场 · 自动离场") : "观察模式不下单"}</small></div><div className="side-stat"><span>风险标记</span><strong className="tabular">{task.decision.riskFlags.length}</strong><small>{task.decision.riskFlags[0] ? displayLabel(task.decision.riskFlags[0], riskLabels, "待确认") : "无"}</small></div><div className="side-note"><ShieldCheck size={16} /><div><b>自动执行边界</b><span>{window.axiomDesktop?.standalone === true ? (task.mode === "LIVE" ? `${task.concurrency ?? 1} 条工作流按 AI 计划自动入场、监控与离场；停止后继续管理已有持仓` : "AI 计划只记录或模拟，不提交实盘") : task.mode === "LIVE" ? (task.autoDecisionEnabled ? "AI 自动入场、监控与离场" : "用户点击入场，AI 自动确认、监控与离场") : "只给出买卖建议，不提交实盘"}</span></div></div></aside>
       </section>
     </div>
   </>;
@@ -1411,7 +1539,7 @@ function SummaryTile({ label, value, icon, tone }: { label: string; value: strin
 function SkillRow({ skill, onApprove, onDelete, busyAction, directAi }: { skill: Skill; onApprove: (skill: Skill) => void; onDelete: (skill: Skill) => void; busyAction: string | null; directAi?: boolean }) { const kind = skill.kind === "guardrail" ? "红线" : skill.kind === "rule" ? "规则" : "专家经验"; const deleting = busyAction === `skill-delete:${skill.id}`; return <div className="skill-row"><div className="skill-name"><span className={`skill-file ${skill.kind}`}><FileText size={16} /></span><div><strong>{skill.title}</strong><span>{skill.summary}</span></div></div><span className={`kind-label kind-${skill.kind}`}>{kind}</span><div className="skill-source"><span>{skill.source}</span><div className="tag-list">{skill.tags.slice(0, 3).map((tag) => <em key={tag}>{tag}</em>)}</div></div><span className="version-label tabular">{skill.version}<small>{directAi ? "直传 AI" : `${skill.chunks} 个切片`}</small></span><div>{skill.status === "APPROVED" ? <span className="approval-label"><CheckCircle2 size={14} />已发布</span> : skill.owned ? <button className="button button-small button-review" disabled={busyAction !== null} onClick={() => onApprove(skill)}><ShieldCheck size={13} />审核发布</button> : <span className="approval-label"><CirclePause size={14} />待审核</span>}</div>{skill.owned && <IconButton label={deleting ? "删除中" : `删除 ${skill.title}`} disabled={busyAction !== null} onClick={() => onDelete(skill)}>{deleting ? <RefreshCw size={13} /> : <Trash2 size={13} />}</IconButton>}</div>; }
 
 function ConnectorsView({ task, currentProviderId, providers, onConnectorTest, onConnectorDiscover, onProviderCreate, onProviderEdit, onProviderTest, onProviderModels, onProviderDelete, onSelectProvider, onCreateTask, busyAction }: { task: Task | null; currentProviderId: string; providers: Provider[]; onConnectorTest: (payload: Record<string, unknown>) => void; onConnectorDiscover: (payload: Record<string, unknown>) => void; onProviderCreate: () => void; onProviderEdit: (provider: Provider) => void; onProviderTest: (provider: Provider) => void; onProviderModels: (provider: Provider) => void; onProviderDelete: (provider: Provider) => void; onSelectProvider: (providerId: string) => void; onCreateTask: () => void; busyAction: string | null }) {
-  return <><section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line" />外部能力</div><h1>连接器</h1><p>配置 AI 和目标网站，模型选择与目标凭据保存在本机。</p></div><button className="button button-primary" onClick={onProviderCreate} disabled={busyAction !== null}><Plus size={16} />添加 Provider</button></section><div className="connector-grid">{task ? <TargetConnector task={task} onTest={onConnectorTest} onDiscover={onConnectorDiscover} busyAction={busyAction} /> : <section className="panel target-panel"><div className="panel-header"><div><div className="panel-kicker"><Waypoints size={14} />目标连接</div><h2>网站 / 桌面 App</h2></div></div><div className="empty-state"><CircleDashed size={16} />还没有任务。可先添加本机 AI Provider，再<button type="button" className="text-button" onClick={onCreateTask}>新建任务</button>连接目标。</div></section>}<section className="panel provider-panel"><div className="panel-header"><div><div className="panel-kicker"><Bot size={14} />模型接入</div><h2>AI Provider</h2></div><span className="secure-label"><LockKeyhole size={13} />本机配置 · 密钥加密</span></div><div className="provider-list">{providers.length ? providers.map((provider) => <ProviderRow key={provider.id} provider={provider} selected={currentProviderId === provider.id} onEdit={onProviderEdit} onTest={onProviderTest} onModels={onProviderModels} onDelete={onProviderDelete} onSelect={onSelectProvider} canSelect={true} busy={busyAction !== null} testing={busyAction === `provider-test:${provider.id}`} syncing={busyAction === `provider-models:${provider.id}`} />) : <div className="empty-state"><CircleDashed size={16} />还没有本机 Provider。添加后本机任务可使用。</div>}</div><div className="provider-note"><ShieldCheck size={15} /><span>Provider 可供本机任务使用，可随时编辑、验证、同步模型或删除。密钥加密保存，页面只显示掩码。</span></div></section></div>{task && <section className="panel permissions-panel"><div className="panel-header"><div><div className="panel-kicker"><KeyRound size={14} />权限边界</div><h2>当前任务授权</h2></div><span className="mode-chip">{task.mode === "LIVE" ? (task.autoDecisionEnabled ? "实盘自动入场" : "实盘手动入场") : task.mode === "SHADOW" ? "影子记录" : "观察 / 建议"}</span></div><div className="permission-grid"><PermissionItem icon={<EyeIcon />} label="读取行情与历史数据" status="允许" tone="green" /><PermissionItem icon={<UserRound size={16} />} label="读取账户与持仓" status="允许" tone="green" /><PermissionItem icon={<ListChecks size={16} />} label="提出交易计划" status="受控" tone="amber" /><PermissionItem icon={<LockKeyhole size={16} />} label="提交订单" status={task.mode !== "LIVE" ? "禁止" : task.autoDecisionEnabled ? "入场自动 · 离场自动" : "入场手动 · 离场自动"} tone={task.mode === "LIVE" ? "amber" : "red"} /><PermissionItem icon={<LockKeyhole size={16} />} label="修改风控与资金" status="禁止" tone="red" /></div></section>}</>;
+  return <><section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line" />外部能力</div><h1>连接器</h1><p>配置 AI 和目标网站，模型选择与目标凭据保存在本机。</p></div><button className="button button-primary" onClick={onProviderCreate} disabled={busyAction !== null}><Plus size={16} />添加 Provider</button></section><div className="connector-grid">{task ? <TargetConnector task={task} onTest={onConnectorTest} onDiscover={onConnectorDiscover} busyAction={busyAction} /> : <section className="panel target-panel"><div className="panel-header"><div><div className="panel-kicker"><Waypoints size={14} />目标连接</div><h2>网站 / 桌面 App</h2></div></div><div className="empty-state"><CircleDashed size={16} />还没有任务。可先添加本机 AI Provider，再<button type="button" className="text-button" onClick={onCreateTask}>新建任务</button>连接目标。</div></section>}<section className="panel provider-panel"><div className="panel-header"><div><div className="panel-kicker"><Bot size={14} />模型接入</div><h2>AI Provider</h2></div><span className="secure-label"><LockKeyhole size={13} />本机配置 · 密钥加密</span></div><div className="provider-list">{providers.length ? providers.map((provider) => <ProviderRow key={provider.id} provider={provider} selected={currentProviderId === provider.id} onEdit={onProviderEdit} onTest={onProviderTest} onModels={onProviderModels} onDelete={onProviderDelete} onSelect={onSelectProvider} canSelect={true} busy={busyAction !== null} testing={busyAction === `provider-test:${provider.id}`} syncing={busyAction === `provider-models:${provider.id}`} />) : <div className="empty-state"><CircleDashed size={16} />还没有本机 Provider。添加后本机任务可使用。</div>}</div><div className="provider-note"><ShieldCheck size={15} /><span>Provider 可供本机任务使用，可随时编辑、验证、同步模型或删除。密钥加密保存，页面只显示掩码。</span></div></section></div>{task && <section className="panel permissions-panel"><div className="panel-header"><div><div className="panel-kicker"><KeyRound size={14} />权限边界</div><h2>当前任务授权</h2></div><span className="mode-chip">{task.mode === "LIVE" ? (window.axiomDesktop?.standalone === true || task.autoDecisionEnabled ? "实盘自动入场" : "实盘手动入场") : task.mode === "SHADOW" ? "影子记录" : "观察 / 建议"}</span></div><div className="permission-grid"><PermissionItem icon={<EyeIcon />} label="读取行情与历史数据" status="允许" tone="green" /><PermissionItem icon={<UserRound size={16} />} label="读取账户与持仓" status="允许" tone="green" /><PermissionItem icon={<ListChecks size={16} />} label="提出交易计划" status="受控" tone="amber" /><PermissionItem icon={<LockKeyhole size={16} />} label="提交订单" status={task.mode !== "LIVE" ? "禁止" : window.axiomDesktop?.standalone === true ? "启动后入场自动 · 离场自动" : task.autoDecisionEnabled ? "入场自动 · 离场自动" : "入场手动 · 离场自动"} tone={task.mode === "LIVE" ? "amber" : "red"} /><PermissionItem icon={<LockKeyhole size={16} />} label="修改风控与资金" status="禁止" tone="red" /></div></section>}</>;
 }
 
 function TargetConnector({ task, onTest, onDiscover, busyAction }: { task: Task; onTest: (payload: Record<string, unknown>) => void; onDiscover: (payload: Record<string, unknown>) => void; busyAction: string | null }) {
@@ -1456,6 +1584,7 @@ function TaskEditModal({ task, onClose, onSave }: { task: Task; onClose: () => v
   const [mode, setMode] = useState<string>(task.mode);
   const [decisionSource, setDecisionSource] = useState<string>(task.decisionSource || "AI");
   const [entryQuantity, setEntryQuantity] = useState(String(task.entryQuantity ?? 1));
+  const [concurrency, setConcurrency] = useState(String(task.concurrency ?? 1));
   const [opensAt] = useState(shanghaiInputValue(task.tradingSession?.opensAt) || defaultSessionInputs().opensAt);
   const [closesAt] = useState(shanghaiInputValue(task.tradingSession?.closesAt) || defaultSessionInputs().closesAt);
   const [busy, setBusy] = useState(false);
@@ -1463,19 +1592,22 @@ function TaskEditModal({ task, onClose, onSave }: { task: Task; onClose: () => v
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (lock.current || !name.trim() || !symbol.trim() || !Number.isSafeInteger(Number(entryQuantity)) || Number(entryQuantity) < 1) return;
+    if (standalone && (!Number.isSafeInteger(Number(concurrency)) || Number(concurrency) < 1 || Number(concurrency) > 20)) return;
     lock.current = true;
     setBusy(true);
     try {
-      await onSave({ name, symbol, timeframe, mode, ...(!standalone && { decisionSource }), entryQuantity: Number(entryQuantity) });
+      await onSave({ name, symbol, timeframe, mode, ...(!standalone && { decisionSource }), ...(standalone && { concurrency: Number(concurrency) }), entryQuantity: Number(entryQuantity) });
     } catch {
       lock.current = false;
       setBusy(false);
     }
   }
-  return <ModalShell title="编辑任务" subtitle="修改任务名称和分析参数。运行中的任务请先停止后再编辑。" onClose={busy ? () => {} : onClose}><form className="modal-form" onSubmit={submit}>
+  return <ModalShell title="编辑任务" subtitle={standalone ? "修改任务参数。运行中或仍有持仓、未决委托时不能修改。" : "修改任务名称和分析参数。运行中的任务请先停止后再编辑。"} onClose={busy ? () => {} : onClose}><form className="modal-form" onSubmit={submit}>
     <label>任务名称<input value={name} onChange={(event) => setName(event.target.value)} autoFocus required disabled={busy} /></label>
     <div className="form-row"><label>交易品种<input value={symbol} onChange={(event) => setSymbol(event.target.value)} required disabled={busy} /></label><label>分析周期<select value={timeframe} onChange={(event) => setTimeframe(event.target.value)} disabled={busy}><option value="15m">15 分钟</option><option value="1m">1 分钟</option><option value="1h">1 小时</option><option value="4h">4 小时</option></select></label></div>
-    <label>单笔下单量<input type="number" min="1" step="1" required value={entryQuantity} onChange={(event) => setEntryQuantity(event.target.value)} disabled={busy} /></label>
+    {standalone
+      ? <div className="form-row"><label>单笔下单量<input type="number" min="1" step="1" required value={entryQuantity} onChange={(event) => setEntryQuantity(event.target.value)} disabled={busy} /></label><label>并发数<input type="number" min="1" max="20" step="1" required value={concurrency} onChange={(event) => setConcurrency(event.target.value)} disabled={busy} /></label></div>
+      : <label>单笔下单量<input type="number" min="1" step="1" required value={entryQuantity} onChange={(event) => setEntryQuantity(event.target.value)} disabled={busy} /></label>}
     {!standalone && <label>决策方式<select value={decisionSource} onChange={event => { setDecisionSource(event.target.value); if (event.target.value === "ALGORITHM") setMode("SHADOW"); }} disabled={busy}><option value="AI">AI 模型</option><option value="ALGORITHM">本机算法</option></select></label>}
     <div className="form-row"><label>开盘时间<input type="datetime-local" aria-label="开盘时间" step={60} value={opensAt} readOnly disabled /></label><label>停盘时间<input type="datetime-local" aria-label="停盘时间" step={60} value={closesAt} readOnly disabled /></label></div>
     <label>运行模式<select value={mode} onChange={(event) => setMode(event.target.value)} disabled={busy}><option value="PAPER">观察 / 建议</option><option value="SHADOW">影子记录</option><option value="LIVE">实盘（可自动下单）</option></select></label>
@@ -1502,6 +1634,7 @@ function TaskModal({ onClose, onCreate, savedCredentials = [] }: { onClose: () =
   const [mode, setMode] = useState(standalone ? "SHADOW" : "LIVE");
   const [decisionSource, setDecisionSource] = useState("AI");
   const [entryQuantity, setEntryQuantity] = useState("1");
+  const [concurrency, setConcurrency] = useState("1");
   const initialSession = defaultSessionInputs();
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
@@ -1509,11 +1642,12 @@ function TaskModal({ onClose, onCreate, savedCredentials = [] }: { onClose: () =
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (lock.current || !Number.isSafeInteger(Number(entryQuantity)) || Number(entryQuantity) < 1) return;
+    if (standalone && (!Number.isSafeInteger(Number(concurrency)) || Number(concurrency) < 1 || Number(concurrency) > 20)) return;
     if (!saved && (!username.trim() || !password)) return;
     lock.current = true;
     setBusy(true);
     try {
-      await onCreate({ name, targetType, targetName, url, installPath, appId, username, password, symbol, timeframe, mode, ...(!standalone && { decisionSource }), entryQuantity: Number(entryQuantity), analysisName, analysisUrl, analysisUsername, analysisPassword });
+      await onCreate({ name, targetType, targetName, url, installPath, appId, username, password, symbol, timeframe, mode, ...(!standalone && { decisionSource }), ...(standalone && { concurrency: Number(concurrency) }), entryQuantity: Number(entryQuantity), analysisName, analysisUrl, analysisUsername, analysisPassword });
     } catch {
       lock.current = false;
       setBusy(false);
@@ -1529,7 +1663,10 @@ function TaskModal({ onClose, onCreate, savedCredentials = [] }: { onClose: () =
         </div>
         <label>目标名称<input value={targetName} onChange={(event) => setTargetName(event.target.value)} /></label>
         {!standalone && <label>决策方式<select value={decisionSource} onChange={event => { setDecisionSource(event.target.value); if (event.target.value === "ALGORITHM") setMode("SHADOW"); }} disabled={busy}><option value="AI">AI 模型</option><option value="ALGORITHM">本机算法</option></select></label>}
-        <label>单笔下单量<input type="number" min="1" step="1" required value={entryQuantity} onChange={(event) => setEntryQuantity(event.target.value)} disabled={busy} /></label>
+        {standalone
+          ? <div className="form-row"><label>单笔下单量<input type="number" min="1" step="1" required value={entryQuantity} onChange={(event) => setEntryQuantity(event.target.value)} disabled={busy} /></label><label>并发数<input type="number" min="1" max="20" step="1" required value={concurrency} onChange={(event) => setConcurrency(event.target.value)} disabled={busy} /></label></div>
+          : <label>单笔下单量<input type="number" min="1" step="1" required value={entryQuantity} onChange={(event) => setEntryQuantity(event.target.value)} disabled={busy} /></label>}
+        {standalone && <div className="modal-footnote"><Bot size={14} />AI 给出入场区间、目标和止损，每条工作流独立管理一笔持仓。默认影子记录，不会下单。</div>}
         <div className="form-row"><label>开盘时间<input type="datetime-local" aria-label="开盘时间" step={60} value={initialSession.opensAt} readOnly disabled /></label><label>停盘时间<input type="datetime-local" aria-label="停盘时间" step={60} value={initialSession.closesAt} readOnly disabled /></label></div>
         {targetType === "website"
           ? <label>网站地址<input value={url} onChange={(event) => setUrl(event.target.value)} type="url" placeholder="https://" /></label>

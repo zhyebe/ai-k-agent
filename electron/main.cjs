@@ -150,37 +150,93 @@ ipcMain.handle("update:get-state", () => currentUpdateState());
 ipcMain.handle("update:check", () => checkForUpdates());
 ipcMain.handle("update:download", () => downloadUpdatePackage());
 
-async function prepareAppForUpdateQuit() {
+// Workflows resume exit-only management on the next launch, but nothing trades
+// while the app is closed. Holding new entries first means the exposure read
+// is final: nothing new can open between the prompt and API shutdown.
+async function holdEntries(hold) {
+  if (!runtimeReady || !apiBaseUrl) return null;
+  try {
+    const response = await fetch(`${apiBaseUrl}/api/runtime/entry-hold`, {
+      method: "POST",
+      headers: { "x-user-token": localToken, "content-type": "application/json" },
+      body: JSON.stringify({ hold }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return { exposed: true, tasks: [], unknown: true };
+    return await response.json();
+  } catch {
+    return { exposed: true, tasks: [], unknown: true };
+  }
+}
+
+// One prompt at a time: a window close and a before-quit (or an update) that
+// race share the same answer, so one cancel cannot release a hold another
+// prompt still relies on.
+let leavingPrompt = null;
+function confirmLeavingExposure(action) {
+  if (!leavingPrompt) leavingPrompt = askLeavingExposure(action).finally(() => { leavingPrompt = null; });
+  return leavingPrompt;
+}
+
+async function askLeavingExposure(action) {
+  const summary = await holdEntries(true);
+  if (!summary?.exposed) return true;
+  const names = (summary.tasks || []).map(task => `· ${task.name}${task.lanes?.length ? `（第 ${task.lanes.join("、")} 条）` : ""}`).join("\n");
+  const options = {
+    type: "warning",
+    buttons: ["取消", action === "update" ? "仍然安装更新" : "仍然退出"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    title: "仍有持仓或未决委托",
+    message: summary.unknown ? "无法确认是否仍有持仓或未决委托" : "仍有持仓或未决委托由 Axiom 管理",
+    detail: `${names ? `${names}\n\n` : ""}${action === "update" ? "安装更新" : "退出"}期间不会盯价、对账或离场，止损和目标不会执行。下次启动会恢复持仓与未决委托的管理，不会开新单。`,
+  };
+  const window = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const { response } = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+  if (response === 1) return true;
+  // Cancelled: lanes that were entering resume; exposed lanes kept managing.
+  await holdEntries(false);
+  return false;
+}
+
+let installingUpdate = false;
+
+// The engine, AI runtime and UI stay up until the installer has actually
+// launched: a failed launch leaves monitoring and position management running
+// and the entry hold can be released normally.
+async function installDownloadedUpdate() {
+  if (!supportsAutoUpdate()) return currentUpdateState();
+  if (installingUpdate) return currentUpdateState();
+  if (!hasDownloadedPackage(updateState) && !latestUpdateAsset) return currentUpdateState();
+  // Download first: positions can open while it runs, so ask only afterwards.
+  if (!downloadedInstallerPath || !fs.existsSync(downloadedInstallerPath)) await downloadUpdatePackage();
+  if (!downloadedInstallerPath || !fs.existsSync(downloadedInstallerPath)) {
+    publishUpdateState({ status: "error", error: updateState.error || "安装包不存在" });
+    return currentUpdateState();
+  }
+  if (!await confirmLeavingExposure("update")) return currentUpdateState();
+  installingUpdate = true;
+  publishUpdateState({ status: "installing", error: null });
+  try {
+    await openInstaller(downloadedInstallerPath);
+  } catch (error) {
+    installingUpdate = false;
+    await holdEntries(false);
+    publishUpdateState({ status: "downloaded", error: error instanceof Error ? error.message : String(error) });
+    return currentUpdateState();
+  }
   quittingForUpdate = true;
   if (updateCheckTimer) {
     clearInterval(updateCheckTimer);
     updateCheckTimer = undefined;
   }
-  await disconnectAiRuntime();
-  await stopApi();
-}
-
-async function installDownloadedUpdate() {
-  if (!supportsAutoUpdate()) return currentUpdateState();
-  if (!hasDownloadedPackage(updateState) && !latestUpdateAsset) return currentUpdateState();
-  publishUpdateState({ status: "installing", error: null });
-  try {
-    if (!downloadedInstallerPath || !fs.existsSync(downloadedInstallerPath)) {
-      await downloadUpdatePackage();
-    }
-    if (!downloadedInstallerPath || !fs.existsSync(downloadedInstallerPath)) {
-      throw new Error("安装包不存在");
-    }
-    await prepareAppForUpdateQuit();
-    await openInstaller(downloadedInstallerPath);
-    if (installTimer) clearTimeout(installTimer);
-    installTimer = setTimeout(() => {
-      app.exit(0);
-    }, 400);
-  } catch (error) {
-    quittingForUpdate = false;
-    publishUpdateState({ status: "downloaded", error: error instanceof Error ? error.message : String(error) });
-  }
+  await disconnectAiRuntime().catch(() => {});
+  await stopApi().catch(() => {});
+  if (installTimer) clearTimeout(installTimer);
+  installTimer = setTimeout(() => {
+    app.exit(0);
+  }, 400);
   return currentUpdateState();
 }
 
@@ -322,6 +378,7 @@ function createWindow() {
   if (!app.isPackaged && process.argv.includes("--dev")) mainWindow.loadURL("http://127.0.0.1:5173");
   else mainWindow.loadFile(path.join(__dirname, "..", "dist", "index.html"));
   mainWindow.webContents.once("did-finish-load", () => publishUpdateState({}));
+  guardWindowClose(mainWindow);
   mainWindow.on("closed", () => { mainWindow = undefined; });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://")) shell.openExternal(url);
@@ -375,13 +432,51 @@ app.on("window-all-closed", () => {
   app.quit();
 });
 
-let browserCleanupDone = false;
-app.on("before-quit", (event) => {
-  if (updateCheckTimer) clearInterval(updateCheckTimer);
-  if (installTimer) clearTimeout(installTimer);
-  if (!browserCleanupDone) {
+// Closing the last window quits; ask first so a cancelled quit keeps the window.
+function guardWindowClose(window) {
+  let allowed = false;
+  window.on("close", event => {
+    if (allowed || quittingForUpdate || stoppingApi) return;
     event.preventDefault();
+    // The update flow either exits or resumes management; never prompt over it.
+    if (installingUpdate) return;
+    confirmLeavingExposure("quit").then(leave => {
+      if (!leave || window.isDestroyed()) return;
+      allowed = true;
+      exposureConfirmed = true;
+      window.close();
+    }, () => {});
+  });
+}
+
+// Isolated tests drive the exit/update guards with a stubbed electron module.
+if (process.env.AXIOM_MAIN_TEST === "1") {
+  module.exports = {
+    confirmLeavingExposure,
+    installDownloadedUpdate,
+    setRuntimeForTest({ baseUrl, ready = true, asset = null, installerPath = "" } = {}) {
+      apiBaseUrl = baseUrl; runtimeReady = ready; latestUpdateAsset = asset; downloadedInstallerPath = installerPath;
+      quittingForUpdate = false; stoppingApi = false; installingUpdate = false;
+    },
+    runtimeStateForTest() { return { runtimeReady, stoppingApi, quittingForUpdate, installingUpdate, updateStatus: updateState.status }; },
+  };
+}
+
+let browserCleanupDone = false;
+let quitInProgress = false;
+let exposureConfirmed = false;
+app.on("before-quit", (event) => {
+  if (browserCleanupDone) return;
+  event.preventDefault();
+  if (quitInProgress || (installingUpdate && !quittingForUpdate)) return;
+  quitInProgress = true;
+  const confirmed = quittingForUpdate || stoppingApi || exposureConfirmed ? Promise.resolve(true) : confirmLeavingExposure("quit");
+  confirmed.then(leave => {
+    if (!leave) { quitInProgress = false; return; }
+    exposureConfirmed = true;
+    if (updateCheckTimer) clearInterval(updateCheckTimer);
+    if (installTimer) clearTimeout(installTimer);
     disconnectAiRuntime().finally(() => stopApi()).finally(() => { browserCleanupDone = true; app.quit(); });
-  }
+  }, () => { quitInProgress = false; });
 });
 }

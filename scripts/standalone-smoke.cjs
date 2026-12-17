@@ -36,7 +36,7 @@ async function main() {
   try {
     let page = await launch();
     const emptyTaskTitle = "创建你的第一个任务";
-    const taskName = "Standalone algorithm";
+    const taskName = "Standalone AI workflow";
     await page.getByRole("heading", { name: emptyTaskTitle, exact: true }).waitFor();
     const firstBase = await page.evaluate(() => window.axiomDesktop.apiBaseUrl);
     assert.match(firstBase, /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -53,21 +53,25 @@ async function main() {
     await taskModal.getByLabel("登录密码", { exact: true }).fill("smoke-target-password");
     assert.equal(await taskModal.getByRole("combobox", { name: /^决策方式/ }).count(), 0);
     assert.equal(await taskModal.getByRole("combobox", { name: /^运行模式/ }).inputValue(), "SHADOW");
+    assert.equal(await taskModal.getByLabel("并发数", { exact: true }).inputValue(), "1");
+    await taskModal.getByLabel("并发数", { exact: true }).fill("2");
     const createdResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/tasks" && response.request().method() === "POST");
     await taskModal.getByRole("button", { name: "创建任务", exact: true }).click();
     const creation = await createdResponse;
     assert.equal(creation.status(), 201);
     const { task } = await creation.json();
-    assert.equal(task.decisionSource, "ALGORITHM");
+    assert.equal(task.decisionSource, "AI");
     assert.equal(task.mode, "SHADOW");
-    assert.equal(task.autoDecisionEnabled, true);
-    assert.equal(task.providerSelectionRequired, false);
+    assert.equal(task.concurrency, 2);
+    assert.equal(task.autoDecisionEnabled, false);
+    assert.equal(task.providerSelectionRequired, true);
     assert.equal(modelCalls, 0);
     await taskModal.waitFor({ state: "hidden" });
     const mode = page.getByRole("combobox", { name: "运行模式", exact: true });
     await mode.selectOption("LIVE");
     await page.getByRole("button", { name: "开始自动交易", exact: true }).waitFor();
-    assert.equal(await page.getByRole("combobox", { name: "分析模型" }).count(), 0);
+    assert.equal(await page.getByRole("combobox", { name: "分析模型" }).count(), 1, "desktop tasks pick a local AI provider");
+    await page.getByRole("region", { name: "并发工作流", exact: true }).getByText(/停止只禁止新入场/).waitFor();
     assert.equal(await page.getByRole("checkbox", { name: "自动入场" }).count(), 0);
     assert.equal(await page.getByRole("dialog").count(), 0);
     await mode.selectOption("SHADOW");
@@ -99,6 +103,7 @@ async function main() {
     const restoredTask = page.getByRole("dialog", { name: "编辑任务", exact: true });
     assert.equal(await restoredTask.getByRole("combobox", { name: /^决策方式/ }).count(), 0);
     assert.equal(await restoredTask.getByRole("combobox", { name: /^运行模式/ }).inputValue(), "SHADOW");
+    assert.equal(await restoredTask.getByLabel("并发数", { exact: true }).inputValue(), "2");
     await restoredTask.getByRole("button", { name: "取消", exact: true }).click();
     await page.getByRole("button", { name: "连接器", exact: true }).first().click();
     const restored = page.locator(".provider-row").filter({ hasText: "Standalone AI" });

@@ -1052,3 +1052,69 @@ export async function requestBrowserActions(provider, context = {}, options = {}
   const actions = Array.isArray(response.parsed.actions) ? response.parsed.actions : [];
   return { ok: true, goal: String(response.parsed.goal || context.goal || ""), actions, note: String(response.parsed.note || "") };
 }
+// Keep native assistant items for the next sampling request (including signed
+// reasoning and Gemini thought signatures). They never enter audit output.
+function agentRequestBody(provider, { instructions, input, history, tools }) {
+  const wire = resolveProviderWireApi(provider);
+  const messages = [{ role: "system", content: instructions }, { role: "user", content: input }];
+  const body = providerRequestBody(provider, messages, { fastAnalysis: true });
+  if (wire === "responses") {
+    body.tools = tools.map(tool => ({ type: "function", ...tool, strict: false }));
+    body.include = ["reasoning.encrypted_content"];
+    for (const { native, outputs } of history) {
+      body.input.push(...native, ...outputs.map(({ id, result }) => ({ type: "function_call_output", call_id: id, output: JSON.stringify(result) })));
+    }
+  } else if (wire === "anthropic") {
+    body.tools = tools.map(({ name, description, parameters }) => ({ name, description, input_schema: parameters }));
+    for (const { native, outputs } of history) {
+      body.messages.push({ role: "assistant", content: native }, { role: "user", content: outputs.map(({ id, result }) => ({
+        type: "tool_result", tool_use_id: id, content: JSON.stringify(result), is_error: !result.ok,
+      })) });
+    }
+  } else if (wire === "gemini") {
+    body.tools = [{ functionDeclarations: tools.map(({ parameters, ...tool }) => ({ ...tool, parametersJsonSchema: parameters })) }];
+    for (const { native, outputs } of history) {
+      body.contents.push(native, { role: "user", parts: outputs.map(({ id, name, result }) => ({ functionResponse: {
+        ...(native.parts.some(p => p.functionCall?.id === id) ? { id } : {}), name, response: result,
+      } })) });
+    }
+  } else {
+    body.tools = tools.map(tool => ({ type: "function", function: tool }));
+    for (const { native, outputs } of history) {
+      body.messages.push(native, ...outputs.map(({ id, result }) => ({ role: "tool", tool_call_id: id, content: JSON.stringify(result) })));
+    }
+  }
+  return body;
+}
+
+export async function requestAgentStep(provider, context, { signal, timeoutMs = 20000 } = {}) {
+  if (!providerReady(provider)) throw new Error("PROVIDER_NOT_READY");
+  const response = await fetch(providerRequestUrl(provider), {
+    method: "POST", headers: providerHeaders(provider, providerApiKey(provider)),
+    body: JSON.stringify(agentRequestBody(provider, context)), signal: requestSignal(timeoutMs, signal),
+  });
+  if (!response.ok) throw new Error("PROVIDER_HTTP_" + response.status);
+  const payload = await readJsonPayload(response);
+  let native, calls;
+  switch (resolveProviderWireApi(provider)) {
+    case "responses":
+      native = payload.output || [];
+      calls = native.filter(item => item.type === "function_call").map(item => ({ id: item.call_id, name: item.name, args: item.arguments }));
+      break;
+    case "anthropic":
+      native = payload.content || [];
+      calls = native.filter(item => item.type === "tool_use").map(item => ({ id: item.id, name: item.name, args: item.input }));
+      break;
+    case "gemini":
+      native = payload.candidates?.[0]?.content;
+      calls = (native?.parts || []).filter(item => item.functionCall).map(({ functionCall }, index) => ({
+        id: functionCall.id || "gemini_" + index, name: functionCall.name, args: functionCall.args || {},
+      }));
+      break;
+    default:
+      native = payload.choices?.[0]?.message;
+      calls = (native?.tool_calls || []).map(item => ({ id: item.id, name: item.function.name, args: item.function.arguments }));
+  }
+  if (calls.some(call => !call.id || !call.name) || new Set(calls.map(call => call.id)).size !== calls.length) throw new Error("INVALID_TOOL_CALL");
+  return { calls, native, text: extractModelText(payload) };
+}

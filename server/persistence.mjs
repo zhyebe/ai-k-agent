@@ -2,6 +2,8 @@ import { entryQuantityForTask } from "./order-quantity.mjs";
 import { DEFAULT_SESSION_CLOSE } from "./exit-policy.mjs";
 import { tradingSkillUpgrade } from "./trading-skill-upgrade.mjs";
 
+const concurrencyForTask = task => Number.isSafeInteger(Number(task?.concurrency)) && Number(task.concurrency) >= 1 ? Number(task.concurrency) : 1;
+
 function json(value) {
   return JSON.stringify(value ?? {});
 }
@@ -216,6 +218,9 @@ export function compactTaskRuntime(task = {}) {
     autoDecisionEnabled: task.autoDecisionEnabled === true,
     decisionSource: task.decisionSource === "ALGORITHM" ? "ALGORITHM" : "AI",
     entryQuantity: entryQuantityForTask(task),
+    concurrency: concurrencyForTask(task),
+    // Lanes carry intents, order ids and fills needed to resume reconciliation.
+    workflowLanes: Array.isArray(task.workflowLanes) ? task.workflowLanes : [],
     autoDecisionCountdownSec: Number(task.autoDecisionCountdownSec || 30),
     pendingAction: task.pendingAction || null,
     unsettledActions: task.unsettledActions || [],
@@ -760,6 +765,8 @@ async function createMySqlAdapter() {
             autoDecisionEnabled: runtime.autoDecisionEnabled === true,
             decisionSource: runtime.decisionSource === "ALGORITHM" ? "ALGORITHM" : "AI",
             entryQuantity: entryQuantityForTask(runtime),
+            concurrency: concurrencyForTask(runtime),
+            workflowLanes: Array.isArray(runtime.workflowLanes) ? runtime.workflowLanes : [],
             autoDecisionCountdownSec: Number(runtime.autoDecisionCountdownSec || 30),
             providerId: "",
             pendingAction: runtime.pendingAction || null,

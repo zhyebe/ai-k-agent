@@ -65,6 +65,62 @@ function publicMarketBook(book) {
   };
 }
 
+// Workflow concurrency is a positive integer (the workflow controller caps
+// lanes at 20); legacy tasks run one lane.
+export const MAX_CONCURRENCY = 20;
+export function parseConcurrency(value) {
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number >= 1 && number <= MAX_CONCURRENCY ? number : null;
+}
+
+export function concurrencyForTask(task) {
+  return parseConcurrency(task?.concurrency) || 1;
+}
+
+const TERMINAL_INTENT = new Set(["CANCELLED", "REJECTED", "FILLED", "NOT_SUBMITTED"]);
+function publicIntent(intent) {
+  const source = asRecord(intent);
+  if (!source || TERMINAL_INTENT.has(String(source.status || ""))) return null;
+  return { kind: source.kind, status: String(source.status || "UNKNOWN"), side: source.side, price: source.price ?? null,
+    quantity: source.quantity ?? null, filledQuantity: Number(source.filledQuantity || 0) };
+}
+
+// Only the documented lane fields leave the process; private reconciliation
+// evidence stays in memory and in the local snapshot. The workflow keeps the
+// entry fill in position.quantity and cumulative exits in exitFilled, so the
+// public quantity is what is still held.
+export function publicWorkflowLane(lane) {
+  const source = asRecord(lane);
+  if (!source) return null;
+  const plan = asRecord(source.plan);
+  const position = asRecord(source.position);
+  const entryQuantity = Number(position?.quantity) || 0;
+  const exitedQuantity = Math.min(entryQuantity, Math.max(0, Number(source.exitFilled) || 0));
+  const entry = publicIntent(source.entryIntent);
+  const exit = publicIntent(source.exitIntent);
+  return {
+    lane: Number(source.lane) || 0,
+    roundId: String(source.roundId || ""),
+    phase: String(source.phase || ""),
+    running: source.running === true,
+    stopRequested: source.stopRequested === true,
+    exitOnly: source.exitOnly === true,
+    plan: plan ? {
+      action: plan.action, entryMin: plan.entryMin, entryMax: plan.entryMax, target: plan.target, stop: plan.stop,
+      hardStop: plan.hardStop, invalidBelow: plan.invalidBelow, invalidAbove: plan.invalidAbove, ttlSec: plan.ttlSec,
+      expires: plan.expires, reason: typeof plan.reason === "string" ? plan.reason.slice(0, 400) : plan.reason,
+    } : null,
+    position: position ? { side: position.side, quantity: entryQuantity - exitedQuantity, entryQuantity, exitedQuantity,
+      entryPrice: position.entryPrice, positionOrderId: position.positionOrderId } : null,
+    pending: entry || exit ? { entry, exit } : null,
+    exitReason: source.exitReason ? String(source.exitReason) : null,
+    grossPnl: source.grossPnl ?? null,
+    exitRetryCount: Number(source.exitRetryCount || 0),
+    lastError: source.lastError ? safeOutputValue(source.lastError) : null,
+    updatedAt: source.updatedAt || null,
+  };
+}
+
 function publicMarket(market) {
   const source = publicMarketBook(market);
   if (!source) return null;
@@ -92,6 +148,9 @@ export function publicTask(task) {
     providerSelectionRequired: task.decisionSource !== "ALGORITHM" && !String(providerId || "").trim(),
     autoDecisionEnabled: task.autoDecisionEnabled === true,
     entryQuantity: entryQuantityForTask(task),
+    concurrency: concurrencyForTask(task),
+    workflowLanes: Array.isArray(task.workflowLanes) ? task.workflowLanes.map(publicWorkflowLane).filter(Boolean) : [],
+    retiredGrossPnl: Number(task.retiredGrossPnl) || 0,
     sessionClose: parseSessionClose(task.sessionClose) || DEFAULT_SESSION_CLOSE,
     tradingSession: effectiveTradingSession(task.tradingSession),
     autoDecisionCountdownSec: Number(task.autoDecisionCountdownSec || 30),
@@ -214,6 +273,8 @@ function sanitizeHydratedTask(task) {
     decisionSource: task.decisionSource === "ALGORITHM" ? "ALGORITHM" : "AI",
     autoDecisionEnabled: task.autoDecisionEnabled === true,
     entryQuantity: entryQuantityForTask(task),
+    concurrency: concurrencyForTask(task),
+    workflowLanes: Array.isArray(task.workflowLanes) ? task.workflowLanes.filter(lane => lane && typeof lane === "object") : [],
     sessionClose: parseSessionClose(task.sessionClose) || DEFAULT_SESSION_CLOSE,
     autoDecisionCountdownSec: Number(task.autoDecisionCountdownSec || 30),
     providerId: "",

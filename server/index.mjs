@@ -1,5 +1,6 @@
 import "./runtime-config.mjs";
-import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import crypto from "node:crypto";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
@@ -11,7 +12,7 @@ import { assertTradingSessionOpen, defaultTradingSession, parseTradingSession, r
 import { createProvider, publicProvider } from "./provider.mjs";
 import { searchKnowledge, getRagStats, indexSkill, removeSkill } from "./rag.mjs";
 import { discoverConnector, listConnectorAdapters } from "./connectors.mjs";
-import { addEvent, collapseDuplicateProviders, findOwnedProviderMatch, findProviderForUser, getAgentOutput, getAgentRuns, getTask, hydrateState, persistConnector, persistDeletedConnector, persistDeletedProvider, persistDeletedSkill, persistDeletedTask, persistProvider, persistSkill, persistTask, publicConnector, publicProviderList, publicSkill, publicState, publicTask, setPersistence, state, subscribeState } from "./store.mjs";
+import { addEvent, collapseDuplicateProviders, concurrencyForTask, parseConcurrency, resolveDefaultProviderId, findOwnedProviderMatch, findProviderForUser, getAgentOutput, getAgentRuns, getTask, hydrateState, persistConnector, persistDeletedConnector, persistDeletedProvider, persistDeletedSkill, persistDeletedTask, persistProvider, persistSkill, persistTask, publicConnector, publicProviderList, publicSkill, publicState, publicTask, publicWorkflowLane, setPersistence, state, subscribeState } from "./store.mjs";
 import { autoJudge, cancelPendingAction, claimManual, confirmPendingAction, runAnalysis, setAutoDecision, setTaskMarketSelection, setTaskMode, setTaskProvider, startController, startTask, stopAllControllers, stopController, stopTask, takeoverPendingAction } from "./engine.mjs";
 import { callBrowserMethod } from "./desktop-browser.mjs";
 import { hasPersistentSecret } from "./crypto.mjs";
@@ -26,6 +27,13 @@ import { closeAllBrowserSessions } from "./browser.mjs";
 
 const app = Fastify({ logger: false, bodyLimit: 8 * 1024 * 1024 });
 const standalone = process.env.AXIOM_STANDALONE === "1";
+// The desktop path drives trading only through the agent workflow controller.
+// Isolated API tests may substitute a mock controller; the Electron app never can.
+const workflows = standalone
+  ? await import(process.env.AXIOM_DESKTOP !== "1" && process.env.AXIOM_STANDALONE_TEST_WORKFLOW
+    ? pathToFileURL(path.resolve(process.env.AXIOM_STANDALONE_TEST_WORKFLOW)).href
+    : "./agent/workflow.mjs")
+  : null;
 if (standalone) app.addHook("onRequest", async (request, reply) => {
   const pathname = request.url.split("?")[0];
   if (pathname.startsWith("/api/admin/") || ["/api/user/login", "/api/user/logout"].includes(pathname)) {
@@ -60,8 +68,9 @@ try {
 hydrateState(restoredState);
 if (standalone) {
   for (const task of state.tasks) {
-    task.decisionSource = "ALGORITHM";
-    task.autoDecisionEnabled = true;
+    // Earlier desktop releases forced the local algorithm; every task now uses AI plans.
+    task.decisionSource = "AI";
+    task.autoDecisionEnabled = false;
     task.summaryExitReviews = [];
     const pending = task.pendingAction;
     if (pending?.status === "SUBMITTING" || (pending?.status === "WAITING" && (pending.source || pending.entrustedOrderIds?.length))) {
@@ -71,13 +80,112 @@ if (standalone) {
       task.pendingAction = { ...pending, status: "CANCELLED", resolvedAt: new Date().toISOString(),
         message: "任务启动后按最新行情重新判断进出场" };
     }
+    // Older releases archived unresolved submissions here; keep every row and
+    // its evidence, only marking interrupted or dispatched ones as unverified.
+    if (Array.isArray(task.unsettledActions)) {
+      task.unsettledActions = task.unsettledActions.map(item => item && (item.status === "SUBMITTING" || legacyDispatchedWaiting(item))
+        ? { ...item, status: "UNVERIFIED", source: item.source || "restart_reconciliation", recoveryObservation: null,
+          message: "提交结果未知，启动后先核实当前委托与持仓" }
+        : item);
+    }
+    task.nextPollAt = null;
+    if (task.target) delete task.target.browserSessionId;
+    // Flat lanes restart from a fresh cycle; exposed lanes keep their checkpoint.
+    resetIdleLanes(task);
+    if (workflows.hasExposure(task)) {
+      // Resumed after startup in reconcile/exit-only management, never new entries.
+      task.nextTrigger = "应用已重启，正在恢复持仓与未决委托的对账和离场";
+      continue;
+    }
     task.monitoringEnabled = false;
     task.stopLocked = true;
     task.status = "PAUSED";
-    task.nextPollAt = null;
-    task.nextTrigger = "应用已重启，请确认行情和持仓后启动任务";
-    if (task.target) delete task.target.browserSessionId;
+    task.nextTrigger = legacyUnresolved(task)
+      ? "旧版提交结果未知：请在目标页核对委托与持仓，确认人工接管后再启动"
+      : "应用已重启，选择模型后重新启动任务";
   }
+}
+
+// Legacy (pre-workflow) submissions live on pendingAction and the archived
+// unsettledActions list. Any of them without a terminal outcome blocks new
+// entries, deletes and account changes until the user takes them over.
+function legacyDispatchedWaiting(item) {
+  return item?.status === "WAITING" && Boolean(item.source || item.entrustedOrderIds?.length);
+}
+function legacyActionOpen(item) {
+  return Boolean(item && typeof item === "object"
+    && (["UNVERIFIED", "SUBMITTING", "AWAITING_FILL"].includes(item.status) || legacyDispatchedWaiting(item)));
+}
+// Scope keys match src/App.tsx legacyPendingScope: the action id, or its slot.
+function legacyActionKey(item, slot) {
+  return String(item?.id || slot);
+}
+function legacyUnresolvedScope(task) {
+  const scope = [];
+  if (legacyActionOpen(task?.pendingAction)) scope.push(legacyActionKey(task.pendingAction, "pending"));
+  (Array.isArray(task?.unsettledActions) ? task.unsettledActions : []).forEach((item, index) => {
+    if (legacyActionOpen(item)) scope.push(legacyActionKey(item, `unsettled:${index}`));
+  });
+  return [...new Set(scope)];
+}
+function legacyUnresolved(task) {
+  return legacyUnresolvedScope(task).length > 0;
+}
+
+function laneExposed(row) {
+  return Boolean(standalone && row && workflows.hasExposure({ workflowLanes: [row] }));
+}
+
+// A flat lane without a live runtime keeps only history (round count, gross
+// PnL, recent outcomes). Stale plans, intents, symbol and mode from a crashed
+// or stopped cycle must not skip READ/LOGIN or submit on the next start.
+function freshLane(row) {
+  return { lane: Number(row.lane), roundId: null, phase: "IDLE", running: false, stopRequested: false, exitOnly: false,
+    plan: null, position: null, mode: null, entryIntent: null, exitIntent: null, exitReason: null, exitFilled: 0, exitValue: 0,
+    entryLocked: false, pnlUnknown: false, exitRetryCount: 0, lastError: null,
+    grossPnl: Number(row.grossPnl) || 0, round: Number(row.round) || 0, recent: Array.isArray(row.recent) ? row.recent : [] };
+}
+
+function resetIdleLanes(task) {
+  if (!standalone || !task) return;
+  const limit = concurrencyForTask(task);
+  let retired = Number(task.retiredGrossPnl) || 0;
+  const lanes = [];
+  for (const row of Array.isArray(task.workflowLanes) ? task.workflowLanes : []) {
+    if (laneExposed(row) || workflows.laneRuntime?.(task, Number(row.lane))) { lanes.push(row); continue; }
+    // Lanes above a lowered concurrency retire; their realised PnL stays on the task.
+    if (Number(row.lane) > limit) { retired += Number(row.grossPnl) || 0; continue; }
+    lanes.push(freshLane(row));
+  }
+  task.workflowLanes = lanes;
+  task.retiredGrossPnl = retired;
+}
+
+function taskHasExposure(task) {
+  return Boolean(standalone && task && (workflows.hasExposure(task) || legacyUnresolved(task)));
+}
+
+// Holdings and unresolved writes must stay under workflow management: block
+// edits, deletes and mode/target changes until reconciliation finishes.
+function managedTaskError(task) {
+  if (!standalone || !task) return "";
+  if (taskHasExposure(task)) return "TASK_HAS_EXPOSURE";
+  if (task.monitoringEnabled === true || (task.workflowLanes || []).some(lane => lane?.running === true)) return "TASK_MUST_BE_STOPPED";
+  return "";
+}
+
+// A credential reference used by a running or exposed task belongs to that
+// task's live trading account until it is flat and stopped.
+function credentialProtected(credentialRef, exceptTaskId = "") {
+  const ref = String(credentialRef || "");
+  if (!ref) return false;
+  return state.tasks.some(task => task.id !== exceptTaskId && managedTaskError(task)
+    && (String(task.target?.credentialRef || "") === ref || String(task.target?.marketAnalysis?.credentialRef || "") === ref));
+}
+
+function ensureTaskProvider(task, providerId, userId) {
+  setTaskProvider(task.id, providerId || task.providerId || "", userId);
+  return task.providerId;
 }
 const restoredCredentials = await persistence.loadCredentials?.().catch(() => []);
 await initVault({ persistedRecords: restoredCredentials });
@@ -185,6 +293,7 @@ async function resolveOwnedCredential({ auth, task = null, profile, username = "
       label: profile?.name || "",
       ownerUserId,
       target,
+      isProtected: ref => credentialProtected(ref),
     });
     return {
       credentialRef: stored.credentialRef,
@@ -272,12 +381,21 @@ async function requireWorkspaceAccess(request, reply) {
   request.auth = auth;
 }
 
+// Desktop deletes await browser cleanup and the snapshot write before the task
+// leaves memory. The id is marked synchronously first so no request can start,
+// edit or re-persist the task in between; the mark is released on any outcome.
+const deletingTasks = new Set();
+function taskDeleting(taskId) {
+  return standalone && Boolean(taskId) && deletingTasks.has(String(taskId));
+}
+
 async function requireTaskAccess(request, reply) {
   const auth = userAuthFromRequest(request);
   if (!auth || auth.type !== "user") return reply.code(401).send({ error: "USER_AUTH_REQUIRED" });
   const taskId = String(request.params?.taskId || request.body?.taskId || request.query?.taskId || "");
   const task = taskId ? getTask(taskId) : null;
   if (taskId && (!task || String(task.ownerUserId || "") !== String(auth.user.id))) return reply.code(403).send({ error: "TASK_ACCESS_DENIED" });
+  if (request.method !== "GET" && taskDeleting(taskId)) return reply.code(409).send({ error: "TASK_DELETING" });
   request.auth = auth;
 }
 
@@ -287,6 +405,7 @@ async function requireConnectorAccess(request, reply) {
   const taskId = String(request.body?.taskId || "");
   const task = taskId ? getTask(taskId) : null;
   if (taskId && !task) return reply.code(404).send({ error: "TASK_NOT_FOUND" });
+  if (taskDeleting(taskId)) return reply.code(409).send({ error: "TASK_DELETING" });
   if (taskId && String(task.ownerUserId || "") !== String(auth.user.id)) return reply.code(403).send({ error: "TASK_ACCESS_DENIED" });
   const requestedConnectorId = String(request.body?.connectorId || "");
   if (task && requestedConnectorId && requestedConnectorId !== String(task.target?.connectorId || "")) {
@@ -450,16 +569,10 @@ if (stateLoadFailed) {
   console.error("skip persistHydratedDefaults/bootstrapDesktopUser: database state was not restored");
 } else {
   if (restoredState) await persistHydratedDefaults();
-  if (standalone) {
-    if (!restoredState) {
-      const content = (await readFile(new URL("../skills/dgkz-dgjj-entry-exit-analysis/SKILL.md", import.meta.url), "utf8")).trim();
-      if (!content) throw new Error("BUNDLED_TRADING_SKILL_EMPTY");
-      const skill = { id: "skill_local_trading", ownerUserId: "local-user", title: "AI 趋势交易：入场、持仓与离场", kind: "expert", status: "APPROVED", version: "v1.0.13", tags: ["优先参考"], source: "应用内置", content, summary: "AI预测入场与目标，算法按双无影线识别闪K；真实观察到影线后重判进出场，正常K不因PROVISIONAL等待", chunks: 0, createdAt: new Date().toISOString() };
-      await persistSkill(skill);
-      state.skills.push(skill);
-      indexSkill(skill);
-    }
-  } else {
+  // New standalone workspaces start without the legacy bundled trading skill:
+  // its flash-K waits and summary exits conflict with the desktop workflow.
+  // Existing skill records are kept as they are and remain accessible.
+  if (!standalone) {
     await bootstrapDesktopUser();
     await migrateTenantOwnership();
   }
@@ -615,11 +728,53 @@ app.get("/api/desktop-ai", { websocket: true, preValidation: requireWorkspaceAcc
   try { socket.send(JSON.stringify({ type: "ai.ready" })); } catch {}
 });
 
+// Electron asks before quitting or installing an update while trades are exposed.
+function exposureSummary(userId) {
+  const tasks = state.tasks.filter(task => userId && String(task.ownerUserId || "") === userId && taskHasExposure(task)).map(task => {
+    const lanes = (task.workflowLanes || []).filter(laneExposed).map(row => {
+      const view = publicWorkflowLane(row);
+      return { lane: view.lane, phase: view.phase, remainingQuantity: view.position?.quantity ?? 0, pending: view.pending };
+    });
+    const legacyScope = legacyUnresolvedScope(task);
+    return { id: task.id, name: task.name, legacyPending: legacyScope.length > 0, legacyPendingCount: legacyScope.length, lanes: lanes.map(item => item.lane), details: lanes };
+  });
+  return { exposed: tasks.length > 0, tasks, entryHold: entryHold.active };
+}
+app.get("/api/runtime/exposure", { preHandler: requireWorkspaceAccess }, async (request) => exposureSummary(String(request.auth?.user?.id || "")));
+
+// Quit/update guard: hold new entries before reading exposure, so nothing can
+// open between the prompt and API shutdown. Exits, reconciliation and
+// in-flight orders keep running throughout.
+//
+// ENTRY_HOLD is a private, memory-only task flag set synchronously by the
+// hold request (non-enumerable, never persisted or broadcast). The workflow
+// controller exports the same symbol: lanes without exposure wait in place,
+// late plans are dropped and every entry write re-checks the flag after
+// queueing and right before submit. Clearing the flag lets the same lanes
+// continue; a lane the user stopped stays stopped.
+const ENTRY_HOLD = Symbol.for("axiom.entryHold");
+if (standalone && workflows.ENTRY_HOLD !== ENTRY_HOLD) throw new Error("WORKFLOW_ENTRY_HOLD_UNSUPPORTED");
+const entryHold = { active: false };
+function setTaskEntryHold(task, hold) {
+  if (hold) Object.defineProperty(task, ENTRY_HOLD, { value: true, writable: true, configurable: true, enumerable: false });
+  else delete task[ENTRY_HOLD];
+}
+app.post("/api/runtime/entry-hold", { preHandler: requireWorkspaceAccess }, async (request, reply) => {
+  if (!standalone) return reply.code(404).send({ error: "NOT_AVAILABLE" });
+  const userId = String(request.auth?.user?.id || "");
+  const hold = request.body?.hold !== false;
+  entryHold.active = hold;
+  // Synchronous for every task: no entry slips in while others are processed.
+  for (const task of state.tasks) if (String(task.ownerUserId || "") === userId) setTaskEntryHold(task, hold);
+  broadcast(userId);
+  return exposureSummary(userId);
+});
 app.get("/api/tasks", { preHandler: requireWorkspaceAccess }, async (request) => ({ tasks: snapshot(request.auth).tasks }));
 app.post("/api/tasks", { preHandler: requireWorkspaceAccess }, async (request, reply) => {
   const body = request.body || {};
   if (!standalone && body.decisionSource !== undefined && !["AI", "ALGORITHM"].includes(body.decisionSource)) return reply.code(400).send({ error: "TASK_DECISION_SOURCE_INVALID" });
-  const decisionSource = standalone ? "ALGORITHM" : body.decisionSource || "AI";
+  const decisionSource = standalone ? "AI" : body.decisionSource || "AI";
+  if (body.concurrency !== undefined && parseConcurrency(body.concurrency) === null) return reply.code(400).send({ error: "CONCURRENCY_MUST_BE_POSITIVE_INTEGER" });
   if (body.sessionClose !== undefined && !parseSessionClose(body.sessionClose)) return reply.code(400).send({ error: "INVALID_SESSION_CLOSE" });
   if (body.entryQuantity !== undefined && parseEntryQuantity(body.entryQuantity) === null) return reply.code(400).send({ error: "ENTRY_QUANTITY_MUST_BE_POSITIVE_INTEGER" });
   const targetType = body.targetType === "app" ? "app" : "website";
@@ -640,7 +795,7 @@ app.post("/api/tasks", { preHandler: requireWorkspaceAccess }, async (request, r
         password: body.password,
       });
     } catch (error) {
-      return reply.code(400).send({ error: error.message || "CREDENTIALS_REQUIRED" });
+      return reply.code(error.message === "CREDENTIAL_IN_USE" ? 409 : 400).send({ error: error.message || "CREDENTIALS_REQUIRED" });
     }
   }
   const analysisUrl = String(body.analysisUrl || "").trim();
@@ -651,7 +806,7 @@ app.post("/api/tasks", { preHandler: requireWorkspaceAccess }, async (request, r
     try {
       analysisResolved = await resolveOwnedCredential({ auth: request.auth, profile: analysisProfile, username: body.analysisUsername, password: body.analysisPassword });
     } catch (error) {
-      return reply.code(400).send({ error: error.message || "ANALYSIS_CREDENTIALS_REQUIRED" });
+      return reply.code(error.message === "CREDENTIAL_IN_USE" ? 409 : 400).send({ error: error.message || "ANALYSIS_CREDENTIALS_REQUIRED" });
     }
   }
   const task = {
@@ -660,13 +815,15 @@ app.post("/api/tasks", { preHandler: requireWorkspaceAccess }, async (request, r
     name: String(body.name || "新建观察任务"),
     status: "READY",
     mode: body.mode === "PAPER" ? "PAPER" : body.mode === "SHADOW" ? "SHADOW"
-      : body.mode === "LIVE" || decisionSource !== "ALGORITHM" ? "LIVE" : "SHADOW",
+      : body.mode === "LIVE" || (!standalone && decisionSource !== "ALGORITHM") ? "LIVE" : "SHADOW",
     decisionSource,
     symbol: String(body.symbol || "DGJJ"),
     timeframe: String(body.timeframe || "15m"),
     automationAuthorized: false,
-    autoDecisionEnabled: standalone || body.autoDecisionEnabled === true,
+    autoDecisionEnabled: !standalone && body.autoDecisionEnabled === true,
     entryQuantity: body.entryQuantity === undefined ? DEFAULT_ENTRY_QUANTITY : parseEntryQuantity(body.entryQuantity),
+    concurrency: body.concurrency === undefined ? 1 : parseConcurrency(body.concurrency),
+    workflowLanes: [],
     autoDecisionCountdownSec: 30,
     sessionClose: parseSessionClose(body.sessionClose || DEFAULT_SESSION_CLOSE),
     tradingSession: tradingSessionFromEnv() || defaultTradingSession(),
@@ -734,17 +891,21 @@ app.post("/api/tasks", { preHandler: requireWorkspaceAccess }, async (request, r
 app.patch("/api/tasks/:taskId", { preHandler: requireTaskAccess }, async (request, reply) => {
   const task = getTask(request.params.taskId);
   if (!task) return reply.code(404).send({ error: "TASK_NOT_FOUND" });
+  const managed = managedTaskError(task);
+  if (managed) return reply.code(409).send({ error: managed });
   if (["STARTING", "MONITORING", "ANALYZING", "RISK_CHECK", "EXECUTING", "STOPPING"].includes(task.status)) {
     return reply.code(409).send({ error: "TASK_MUST_BE_STOPPED" });
   }
   const body = request.body || {};
+  if (body.concurrency !== undefined && parseConcurrency(body.concurrency) === null) return reply.code(400).send({ error: "CONCURRENCY_MUST_BE_POSITIVE_INTEGER" });
   if (!standalone && body.decisionSource !== undefined && !["AI", "ALGORITHM"].includes(body.decisionSource)) return reply.code(400).send({ error: "TASK_DECISION_SOURCE_INVALID" });
   const changesSource = !standalone && body.decisionSource !== undefined && body.decisionSource !== (task.decisionSource || "AI");
   if (changesSource && (task.monitoringEnabled || task.pendingAction?.status === "SUBMITTING")) return reply.code(409).send({ error: "TASK_MUST_BE_STOPPED" });
   if (body.sessionClose !== undefined && !parseSessionClose(body.sessionClose)) return reply.code(400).send({ error: "INVALID_SESSION_CLOSE" });
   if (body.entryQuantity !== undefined && parseEntryQuantity(body.entryQuantity) === null) return reply.code(400).send({ error: "ENTRY_QUANTITY_MUST_BE_POSITIVE_INTEGER" });
-  const previous = { name: task.name, symbol: task.symbol, timeframe: task.timeframe, mode: task.mode, entryQuantity: task.entryQuantity, sessionClose: task.sessionClose, tradingSession: task.tradingSession, updatedAt: task.updatedAt, decisionSource: task.decisionSource, pendingAction: task.pendingAction };
+  const previous = { name: task.name, symbol: task.symbol, timeframe: task.timeframe, mode: task.mode, entryQuantity: task.entryQuantity, concurrency: task.concurrency, sessionClose: task.sessionClose, tradingSession: task.tradingSession, updatedAt: task.updatedAt, decisionSource: task.decisionSource, pendingAction: task.pendingAction };
   if (body.entryQuantity !== undefined) task.entryQuantity = parseEntryQuantity(body.entryQuantity);
+  if (body.concurrency !== undefined) task.concurrency = parseConcurrency(body.concurrency);
   if (body.sessionClose !== undefined) task.sessionClose = parseSessionClose(body.sessionClose);
   task.name = String(body.name ?? task.name).trim().slice(0, 160) || task.name;
   task.symbol = String(body.symbol ?? task.symbol).trim().slice(0, 32) || task.symbol;
@@ -773,14 +934,33 @@ app.patch("/api/tasks/:taskId", { preHandler: requireTaskAccess }, async (reques
 app.delete("/api/tasks/:taskId", { preHandler: requireTaskAccess }, async (request, reply) => {
   const task = getTask(request.params.taskId);
   if (!task) return reply.code(404).send({ error: "TASK_NOT_FOUND" });
-  try { stopTask(task.id); } catch { stopController(task.id); }
-  await callBrowserMethod("closeBrowserSession", task.ownerUserId, { sessionId: task.target?.browserSessionId || `task:${task.id}` }).catch(() => {});
-  try {
-    await persistDeletedTask({ taskId: task.id, ownerUserId: request.auth.user.id });
-  } catch {
-    return reply.code(503).send({ error: "TASK_DELETE_FAILED" });
+  if (standalone) {
+    if (taskHasExposure(task)) return reply.code(409).send({ error: "TASK_HAS_EXPOSURE" });
+    if (managedTaskError(task)) {
+      // Lanes wind down asynchronously; deleting now could let a late lane write
+      // resurrect the task, so stop new entries and ask for a retry.
+      await workflows.stopWorkflows(task);
+      broadcast(request.auth.user.id);
+      return reply.code(409).send({ error: taskHasExposure(task) ? "TASK_HAS_EXPOSURE" : "TASK_STOPPING" });
+    }
+    deletingTasks.add(String(task.id));
+  } else {
+    try { stopTask(task.id); } catch { stopController(task.id); }
   }
-  removeTaskFromMemory(task.id);
+  try {
+    await callBrowserMethod("closeBrowserSession", task.ownerUserId, { sessionId: task.target?.browserSessionId || `task:${task.id}` }).catch(() => {});
+    // A request admitted before the mark may still have changed the task.
+    const managed = standalone ? managedTaskError(task) : "";
+    if (managed) return reply.code(409).send({ error: managed });
+    try {
+      await persistDeletedTask({ taskId: task.id, ownerUserId: request.auth.user.id });
+    } catch {
+      return reply.code(503).send({ error: "TASK_DELETE_FAILED" });
+    }
+    removeTaskFromMemory(task.id);
+  } finally {
+    deletingTasks.delete(String(task.id));
+  }
   addEvent("task_deleted", `已删除任务：${task.name}`, { userId: request.auth.user.id });
   broadcast(request.auth.user.id);
   return { ok: true };
@@ -791,6 +971,15 @@ app.post("/api/tasks/:taskId/start", { preHandler: requireTaskAccess }, async (r
     const task = getTask(request.params.taskId);
     if (!task) throw new Error("TASK_NOT_FOUND");
     assertTradingSessionOpen(parseTradingSession(task.tradingSession) || tradingSessionFromEnv());
+    if (standalone) {
+      if (legacyUnresolved(task)) return reply.code(409).send({ error: "TASK_LEGACY_UNRESOLVED" });
+      if (entryHold.active) return reply.code(409).send({ error: "APP_EXIT_PENDING" });
+      const providerId = ensureTaskProvider(task, request.body?.providerId, request.auth.user.id);
+      resetIdleLanes(task);
+      const started = await workflows.startWorkflows(task, { userId: request.auth.user.id, providerId, trigger: "manual" });
+      broadcast();
+      return { task: publicTask(started || task) };
+    }
     if (task.decisionSource !== "ALGORITHM" && request.body?.providerId) setTaskProvider(request.params.taskId, request.body.providerId, request.auth.user.id);
     const started = startTask(request.params.taskId);
     broadcast();
@@ -798,12 +987,28 @@ app.post("/api/tasks/:taskId/start", { preHandler: requireTaskAccess }, async (r
   } catch (error) { return reply.code(400).send({ error: error.message }); }
 });
 app.post("/api/tasks/:taskId/stop", { preHandler: requireTaskAccess }, async (request, reply) => {
+  if (standalone) {
+    try {
+      const task = getTask(request.params.taskId);
+      if (!task) return reply.code(404).send({ error: "TASK_NOT_FOUND" });
+      const raw = request.body?.lane;
+      const lane = raw === undefined || raw === null ? null : raw;
+      if (lane !== null && !(Number.isSafeInteger(lane) && lane >= 1)) return reply.code(400).send({ error: "LANE_INVALID" });
+      if (lane !== null && !(task.workflowLanes || []).some(item => Number(item?.lane) === lane)) return reply.code(404).send({ error: "LANE_NOT_FOUND" });
+      // Stopping blocks new entries; held positions and unresolved orders stay managed.
+      const stopped = await workflows.stopWorkflows(task, lane);
+      broadcast();
+      return { task: publicTask(stopped || task) };
+    } catch (error) { return reply.code(400).send({ error: error.message }); }
+  }
   try { const task = stopTask(request.params.taskId); broadcast(); return { task: publicTask(task) }; } catch (error) { return reply.code(400).send({ error: error.message }); }
 });
 app.post("/api/tasks/:taskId/manual", { preHandler: requireTaskAccess }, async (request, reply) => {
+  if (standalone) return reply.code(404).send({ error: "NOT_AVAILABLE_IN_STANDALONE" });
   try { const task = claimManual(request.params.taskId); broadcast(); return { task: publicTask(task) }; } catch (error) { return reply.code(400).send({ error: error.message }); }
 });
 app.post("/api/tasks/:taskId/auto-judge", { preHandler: requireTaskAccess }, async (request, reply) => {
+  if (standalone) return reply.code(404).send({ error: "NOT_AVAILABLE_IN_STANDALONE" });
   try {
     if (getTask(request.params.taskId)?.decisionSource !== "ALGORITHM" && request.body?.providerId) setTaskProvider(request.params.taskId, request.body.providerId, request.auth.user.id);
     const task = autoJudge(request.params.taskId);
@@ -812,8 +1017,8 @@ app.post("/api/tasks/:taskId/auto-judge", { preHandler: requireTaskAccess }, asy
   } catch (error) { return reply.code(400).send({ error: error.message }); }
 });
 app.post("/api/tasks/:taskId/auto-decision", { preHandler: requireTaskAccess }, async (request, reply) => {
+  if (standalone) return reply.code(404).send({ error: "NOT_AVAILABLE_IN_STANDALONE" });
   try {
-    if (standalone) return { task: publicTask(getTask(request.params.taskId)) };
     const task = setAutoDecision(request.params.taskId, { enabled: request.body?.enabled === true, countdownSec: request.body?.countdownSec });
     broadcast();
     return { task: publicTask(task) };
@@ -831,6 +1036,8 @@ app.post("/api/tasks/:taskId/provider", { preHandler: requireTaskAccess }, async
   }
 });
 app.post("/api/tasks/:taskId/market-selection", { preHandler: requireTaskAccess }, async (request, reply) => {
+  const managed = managedTaskError(getTask(request.params.taskId));
+  if (managed) return reply.code(409).send({ error: managed });
   try {
     const task = setTaskMarketSelection(request.params.taskId, request.body || {}, request.auth.user.id);
     broadcast();
@@ -840,6 +1047,8 @@ app.post("/api/tasks/:taskId/market-selection", { preHandler: requireTaskAccess 
   }
 });
 app.post("/api/tasks/:taskId/mode", { preHandler: requireTaskAccess }, async (request, reply) => {
+  const managed = managedTaskError(getTask(request.params.taskId));
+  if (managed) return reply.code(409).send({ error: managed });
   try {
     const task = setTaskMode(request.params.taskId, request.body?.mode);
     broadcast();
@@ -849,12 +1058,43 @@ app.post("/api/tasks/:taskId/mode", { preHandler: requireTaskAccess }, async (re
   }
 });
 app.post("/api/tasks/:taskId/pending-action/confirm", { preHandler: requireTaskAccess }, async (request, reply) => {
+  if (standalone) return reply.code(404).send({ error: "NOT_AVAILABLE_IN_STANDALONE" });
   try { const task = await confirmPendingAction(request.params.taskId, { source: "manual_confirm" }); broadcast(); return { task: publicTask(task) }; } catch (error) { return reply.code(400).send({ error: error.message }); }
 });
 app.post("/api/tasks/:taskId/pending-action/cancel", { preHandler: requireTaskAccess }, async (request, reply) => {
+  if (standalone) return reply.code(404).send({ error: "NOT_AVAILABLE_IN_STANDALONE" });
   try { const task = cancelPendingAction(request.params.taskId); broadcast(); return { task: publicTask(task) }; } catch (error) { return reply.code(400).send({ error: error.message }); }
 });
 app.post("/api/tasks/:taskId/pending-action/takeover", { preHandler: requireTaskAccess }, async (request, reply) => {
+  if (standalone) {
+    // Only an old release's unresolved submission can be handed to the user; its
+    // evidence stays on the record. Workflow lanes reconcile on their own.
+    const task = getTask(request.params.taskId);
+    if (!task) return reply.code(404).send({ error: "TASK_NOT_FOUND" });
+    const scope = legacyUnresolvedScope(task);
+    if (scope.length) {
+      // The UI confirms the exact rows it showed; a changed set needs a fresh check.
+      const body = request.body || {};
+      if (body.actionIds !== undefined) {
+        const confirmed = Array.isArray(body.actionIds) ? [...new Set(body.actionIds.map(String))].sort() : [];
+        if (confirmed.join("\n") !== [...scope].sort().join("\n")) return reply.code(409).send({ error: "TASK_LEGACY_SCOPE_CHANGED", actionIds: scope });
+      }
+      const previous = { pendingAction: task.pendingAction, unsettledActions: task.unsettledActions, nextTrigger: task.nextTrigger };
+      const resolvedAt = new Date().toISOString();
+      const message = "已人工接管旧版未决委托，请在目标页核对订单与持仓";
+      // Only unresolved legacy rows change; terminal rows, evidence and workflow lanes stay as they are.
+      const takeOver = item => legacyActionOpen(item)
+        ? { ...item, status: "TAKEN_OVER", previousStatus: item.status, previousSource: item.source ?? null, source: "manual_takeover", resolvedAt, message }
+        : item;
+      task.pendingAction = takeOver(task.pendingAction) ?? null;
+      if (Array.isArray(task.unsettledActions)) task.unsettledActions = task.unsettledActions.map(takeOver);
+      if (!workflows.hasExposure(task)) task.nextTrigger = "旧版未决委托已人工接管，可选择模型后启动";
+      try { await persistTask(task); } catch { Object.assign(task, previous); return reply.code(503).send({ error: "TASK_UPDATE_FAILED" }); }
+      addEvent("legacy_pending_taken_over", message, { taskId: task.id, userId: request.auth.user.id, pendingId: scope[0], pendingIds: scope });
+      broadcast(request.auth.user.id);
+    }
+    return { task: publicTask(task) };
+  }
   try { const task = takeoverPendingAction(request.params.taskId); broadcast(); return { task: publicTask(task) }; } catch (error) { return reply.code(400).send({ error: error.message }); }
 });
 app.post("/api/tasks/:taskId/analyze", { preHandler: requireTaskAccess }, async (request, reply) => {
@@ -862,6 +1102,13 @@ app.post("/api/tasks/:taskId/analyze", { preHandler: requireTaskAccess }, async 
     const task = getTask(request.params.taskId);
     if (!task) throw new Error("TASK_NOT_FOUND");
     assertTradingSessionOpen(parseTradingSession(task.tradingSession) || tradingSessionFromEnv());
+    if (standalone) {
+      // One-off analysis never writes orders.
+      const providerId = ensureTaskProvider(task, request.body?.providerId, request.auth.user.id);
+      const result = await workflows.analyzeWorkflow(task, { userId: request.auth.user.id, providerId, trigger: "manual" });
+      broadcast();
+      return { ...result, task: publicTask(result?.task || task), output: getAgentOutput(task.id, result?.run?.id, 400) };
+    }
     if (task.decisionSource !== "ALGORITHM" && request.body?.providerId) setTaskProvider(request.params.taskId, request.body.providerId, request.auth.user.id);
     const result = await runAnalysis(request.params.taskId, request.body?.providerId || getTask(request.params.taskId)?.providerId || "", { trigger: "manual", userId: request.auth.user.id });
     broadcast();
@@ -919,7 +1166,10 @@ app.post("/api/connectors/discover", { preHandler: requireConnectorAccess }, asy
     const body = request.body || {};
     const profile = await upsertConnector(discoverConnector(body), request.auth);
     const task = body.taskId ? getTask(String(body.taskId)) : null;
-    if (task) {
+    const managed = managedTaskError(task);
+    // A running or exposed task keeps its target; rediscovering it changes nothing.
+    if (managed && profile.connectorId !== task.target?.connectorId) return reply.code(409).send({ error: managed });
+    if (task && !managed) {
       applyConnectorToTask(task, profile);
       persistTask(task);
     }
@@ -949,7 +1199,12 @@ app.post("/api/connectors/test", { preHandler: requireConnectorAccess }, async (
     if (task && !hasTarget && profile.connectorId !== task.target?.connectorId) return reply.code(403).send({ error: "CONNECTOR_TASK_MISMATCH" });
     if (!hasTarget && String(profile.ownerUserId || "") !== request.auth.user.id) return reply.code(403).send({ error: "CONNECTOR_ACCESS_DENIED" });
     if (request.auth.type === "user" && !task && String(profile.ownerUserId || "") !== request.auth.user.id) return reply.code(403).send({ error: "CONNECTOR_ACCESS_DENIED" });
-    const targetChanged = Boolean(task && task.target?.connectorId && task.target.connectorId !== profile.connectorId);
+    // A fresh discovery carries the raw id; compare with the owner-scoped id it is saved under.
+    const requestedConnectorId = hasTarget ? rememberConnector(profile, request.auth).connectorId : profile.connectorId;
+    const targetChanged = Boolean(task && task.target?.connectorId && task.target.connectorId !== requestedConnectorId);
+    if (managedTaskError(task) && targetChanged) return reply.code(409).send({ error: managedTaskError(task) });
+    const initialConnectorId = String(task?.target?.connectorId || "");
+    const initialCredentialRef = String(task?.target?.credentialRef || "");
     const resolved = await resolveOwnedCredential({
       auth: request.auth,
       task,
@@ -959,6 +1214,11 @@ app.post("/api/connectors/test", { preHandler: requireConnectorAccess }, async (
       targetChanged,
     });
     const credentialRef = resolved.credentialRef;
+    // Re-check after the vault write: the task may have started meanwhile, and a
+    // managed task never switches account or opens a probe login with another one.
+    if (task && managedTaskError(task) && (credentialRef !== String(task.target?.credentialRef || "") || task.target?.connectorId !== requestedConnectorId)) {
+      return reply.code(409).send({ error: managedTaskError(task) });
+    }
     const credentialOwnerUserId = resolved.credentialOwnerUserId;
     const accountLabel = resolved.accountLabel;
     const credentialOptions = ownerOptions(request.auth, task?.id);
@@ -1044,7 +1304,17 @@ app.post("/api/connectors/test", { preHandler: requireConnectorAccess }, async (
       code = "APP_CONNECTION_REQUIRES_ADAPTER";
       message = "桌面 App 需要目标专属适配器后才能验证连接";
     }
-    if (task) {
+    // The probe awaited the browser; verify against the latest task before writing.
+    const latest = task && getTask(task.id) === task ? task : null;
+    if (task && !latest) return reply.code(404).send({ error: "TASK_NOT_FOUND" });
+    if (latest && managedTaskError(latest)) {
+      if (latest.target?.connectorId !== profile.connectorId || String(latest.target?.credentialRef || "") !== credentialRef) {
+        return reply.code(409).send({ error: managedTaskError(latest) });
+      }
+    } else if (latest && (String(latest.target?.connectorId || "") !== initialConnectorId || String(latest.target?.credentialRef || "") !== initialCredentialRef)) {
+      return reply.code(409).send({ error: "TASK_TARGET_CHANGED" });
+    }
+    if (latest && !managedTaskError(latest)) {
       applyConnectorToTask(task, profile);
       task.target.credentialRef = credentialRef;
       task.target.credentialOwnerUserId = credentialOwnerUserId;
@@ -1060,7 +1330,7 @@ app.post("/api/connectors/test", { preHandler: requireConnectorAccess }, async (
     broadcast();
     return { ok, code, message, connectorId: profile.connectorId, type: profile.type, name: profile.name, target: profile.target, adapterId: profile.adapterId, adapterVersion: profile.adapterVersion, connectionStatus, loginStatus, credentialStatus: hasCredential ? "已托管" : "未配置", credentialRef, accountLabel, observedUrl, browserMode, liveExecution: profile.liveExecution === true, capabilities: profile.capabilities, executionModes: profile.executionModes };
   } catch (error) {
-    return reply.code(400).send({ error: error.message || "CONNECTOR_TEST_FAILED" });
+    return reply.code(error.message === "CREDENTIAL_IN_USE" ? 409 : 400).send({ error: error.message || "CONNECTOR_TEST_FAILED" });
   }
 });
 
@@ -1242,7 +1512,23 @@ app.get("/api/admin/summary", { preHandler: requireAdmin }, async () => {
 
 const port = Number(process.env.PORT || 8787);
 const host = String(process.env.HOST || "127.0.0.1");
-for (const task of state.tasks) if (task.monitoringEnabled === true || (task.monitoringEnabled === undefined && task.status === "MONITORING")) startController(task.id, { userId: task.ownerUserId || "" });
+if (standalone) {
+  // Restart restores only exposed lanes, in reconcile/exit-only management.
+  for (const task of state.tasks) {
+    if (!workflows.hasExposure(task)) continue;
+    const userId = task.ownerUserId || "";
+    const providerId = resolveDefaultProviderId(userId);
+    if (providerId) task.providerId = providerId;
+    try {
+      await workflows.resumeWorkflows(task, { userId, providerId, trigger: "restart" });
+    } catch (error) {
+      task.nextTrigger = `恢复持仓管理失败：${error.message}`;
+      addEvent("workflow_resume_failed", task.nextTrigger, { taskId: task.id });
+    }
+  }
+} else {
+  for (const task of state.tasks) if (task.monitoringEnabled === true || (task.monitoringEnabled === undefined && task.status === "MONITORING")) startController(task.id, { userId: task.ownerUserId || "" });
+}
 
 async function rollStoredTradingSessions() {
   const now = Date.now();
@@ -1274,6 +1560,7 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(tradingSessionTimer);
+  if (workflows) await workflows.shutdownWorkflows().catch(error => console.error("workflow shutdown failed", error));
   stopAllControllers();
   for (const entry of streams) entry.socket.close();
   for (const client of sseClients) client.reply.raw.end();

@@ -112,7 +112,11 @@ export interface PendingAction {
   signalTier?: "AI_RECOGNITION" | "ALGORITHM" | "EXPLORATORY" | "CAUTIOUS" | "STANDARD" | "STRONG" | "VERY_STRONG" | "HOLD";
   status: "WAITING" | "SUBMITTING" | "AWAITING_FILL" | "UNVERIFIED" | "REJECTED" | "CONFIRMED" | "TAKEN_OVER" | "CANCELLED" | "RECONCILED";
   baselinePositionQty?: number;
-  source?: "manual_confirm" | "auto_timeout" | "manual_takeover" | "manual_cancel" | null;
+  source?: "manual_confirm" | "auto_timeout" | "manual_takeover" | "manual_cancel" | "restart_reconciliation" | null;
+  entrustedOrderIds?: string[];
+  // Kept on desktop legacy takeover as the row's original evidence.
+  previousStatus?: PendingAction["status"];
+  previousSource?: string | null;
   suggestedQty: number | null;
   quantityLimitApplied?: boolean;
   suggestedPrice: number | null;
@@ -351,6 +355,47 @@ export interface TradingSession {
   closesAt: string;
 }
 
+export interface WorkflowPlan {
+  action?: "BUY" | "SELL" | "WAIT" | "UPDATE" | "EXIT";
+  entryMin?: number | null;
+  entryMax?: number | null;
+  target?: number | null;
+  stop?: number | null;
+  hardStop?: number | null;
+  invalidBelow?: number | null;
+  invalidAbove?: number | null;
+  ttlSec?: number | null;
+  expires?: number | null;
+  reason?: string;
+}
+
+export interface WorkflowIntent {
+  kind?: "ENTRY" | "EXIT";
+  status: string;
+  side?: string;
+  price?: number | null;
+  quantity?: number | null;
+  filledQuantity: number;
+}
+
+export interface WorkflowLane {
+  lane: number;
+  roundId: string;
+  phase: string;
+  running: boolean;
+  stopRequested: boolean;
+  exitOnly?: boolean;
+  plan: WorkflowPlan | null;
+  // quantity is the remainder still held; entryQuantity the original fill.
+  position: { side?: string; quantity?: number; entryQuantity?: number; exitedQuantity?: number; entryPrice?: number; positionOrderId?: string } | null;
+  pending?: { entry: WorkflowIntent | null; exit: WorkflowIntent | null } | null;
+  exitReason?: string | null;
+  grossPnl: number | null;
+  exitRetryCount: number;
+  lastError: unknown;
+  updatedAt?: string | null;
+}
+
 export interface Task {
   summaryExitBatch?: { id: string; phase: "EXIT_ALL" | "EXIT_LOSERS" | "WATCH_WINNERS" | "EXIT_WINNERS" | "COMPLETE" | "INVALIDATED";
     triggerPnl: number; winnerDeadlineAt?: string; lastWinnerProfit?: number; reason?: string } | null;
@@ -411,6 +456,9 @@ export interface Task {
   exitMonitor?: { status: string; checkedAt: string; message: string } | null;
   exitPlans?: Array<{ positionId: string; heldSide: "LONG" | "SHORT"; quantity: number; takeProfitPrice: number | null; stopLossPrice: number | null; realtimeTakeProfit?: { valueAbove: number; takeProfitPrice: number } | null; expiresAt: string; status: string }>;
   entryQuantity?: number;
+  concurrency?: number;
+  workflowLanes?: WorkflowLane[];
+  retiredGrossPnl?: number;
   autoDecisionCountdownSec?: number;
   providerId?: string;
   providerSelectionRequired?: boolean;

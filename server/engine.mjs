@@ -831,8 +831,12 @@ export function setTaskMode(taskId, mode) {
     resumeMonitoringAfterAction(task);
   }
   task.updatedAt = new Date().toISOString();
+  // Desktop LIVE tasks are driven by the agent workflow: an explicit start
+  // authorizes automatic entries and exits, independent of autoDecisionEnabled.
+  const desktop = process.env.AXIOM_STANDALONE === "1";
   addEvent("task_mode_updated", next === "LIVE"
-    ? (task.autoDecisionEnabled ? "任务已切换为实盘全自动接管" : "任务已切换为实盘：AI 填表，用户在目标页提交")
+    ? (desktop ? "任务已切换为实盘：启动后各工作流按 AI 计划自动入场与离场"
+      : task.autoDecisionEnabled ? "任务已切换为实盘全自动接管" : "任务已切换为实盘：AI 填表，用户在目标页提交")
     : `任务已切换为${next === "SHADOW" ? "影子记录" : "观察 / 建议"}`, { taskId, mode: next, previous });
   persistTask(task);
   return task;

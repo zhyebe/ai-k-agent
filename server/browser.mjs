@@ -217,8 +217,9 @@ async function getSession(sessionId = "default", allowRecreate = true) {
   return { ...session, sessionId: key };
 }
 
-export async function collectTables(page) {
-  return page.evaluate(() => {
+// Runs inside the page. Shared with the ego-browser workflow script.
+export function tablesInPage() {
+  {
     const visible = (element) => {
       const style = window.getComputedStyle(element);
       const rect = element.getBoundingClientRect();
@@ -238,11 +239,16 @@ export async function collectTables(page) {
         || Boolean(owner?.pageData && (owner.pageData.total == null || owner.isNetWrong === true)),
       };
     }).filter((table) => table.rows.some((row) => row.length));
-  });
+  }
 }
 
-async function collectHqChart(page) {
-  return page.evaluate(() => {
+export async function collectTables(page) {
+  return page.evaluate(tablesInPage);
+}
+
+// Runs inside the page. Shared with the ego-browser workflow script.
+export function hqChartInPage() {
+  {
     const serializeRow = (row) => {
       if (!row || typeof row !== "object") return null;
       const close = Number(row.Close ?? row.close);
@@ -302,7 +308,11 @@ async function collectHqChart(page) {
       try { inspectChart(JSChart.GetChart()); } catch {}
     }
     return { klines: best, symbol, period, klineCount: best.length };
-  }).catch(() => ({ klines: [], symbol: "", period: "", klineCount: 0 }));
+  }
+}
+
+async function collectHqChart(page) {
+  return page.evaluate(hqChartInPage).catch(() => ({ klines: [], symbol: "", period: "", klineCount: 0 }));
 }
 
 function productOptionText(value) {

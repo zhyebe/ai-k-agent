@@ -254,8 +254,9 @@ export async function deleteTask(taskId: string) {
   return request<{ ok: boolean }>(`/api/tasks/${taskId}`, { method: "DELETE" });
 }
 
-export async function stopTask(taskId: string): Promise<Task> {
-  return (await request<{ task: Task }>(`/api/tasks/${taskId}/stop`, { method: "POST", body: "{}" })).task;
+// Omit lane to stop every lane. Stopping blocks new entries only; held positions keep being managed.
+export async function stopTask(taskId: string, lane?: number): Promise<Task> {
+  return (await request<{ task: Task }>(`/api/tasks/${taskId}/stop`, { method: "POST", body: JSON.stringify(lane === undefined ? {} : { lane }) })).task;
 }
 
 export async function claimManual(taskId: string): Promise<Task> {
@@ -295,7 +296,7 @@ export async function takeoverPendingAction(taskId: string): Promise<Task> {
 }
 
 export async function analyzeTask(taskId: string, providerId?: string) {
-  return request<{ task: Task; run?: AgentRun; route?: string; output?: AgentOutputLine[]; skipped?: boolean }>(`/api/tasks/${taskId}/analyze`, { method: "POST", body: JSON.stringify(providerId ? { providerId } : {}) });
+  return request<{ task: Task; run?: AgentRun | null; route?: string; code?: string; output?: AgentOutputLine[]; skipped?: boolean }>(`/api/tasks/${taskId}/analyze`, { method: "POST", body: JSON.stringify(providerId ? { providerId } : {}) });
 }
 
 export async function fetchAgentOutput(taskId: string, runId = "", options?: RequestOptions) {
